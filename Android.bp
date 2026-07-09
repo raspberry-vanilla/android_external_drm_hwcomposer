@@ -52,6 +52,7 @@ cc_defaults {
     cflags: [
         "-Wall",
         "-Werror",
+        "-Wthread-safety",
     ],
 
     cppflags: [
@@ -194,6 +195,7 @@ cc_defaults {
         "-DUSE_IMAPPER4_METADATA_API",
         "-Wall",
         "-Werror",
+        "-Wthread-safety",
     ],
 }
 
@@ -455,6 +457,11 @@ cc_test_host {
     ],
     header_libs: [
         "drm_hwcomposer_sdm_stub_headers",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wthread-safety",
     ],
     cppflags: [
         "-DHAS_LZ4",
