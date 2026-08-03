@@ -17,12 +17,14 @@
 #pragma once
 
 #include <android-base/thread_annotations.h>
+
 #include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -74,23 +76,27 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
       -> std::map<CompositionAttributes, CompositionStats> override;
   auto PullActiveDisplayCounts() -> ActiveDisplayCounts override;
 
-  std::string DumpState();
+  std::string DumpState() EXCLUDES(displays_mutex_);
 
   // Virtual Display functions.
   std::optional<DisplayHandle> CreateVirtualDisplay(uint32_t width,
-                                                    uint32_t height);
-  bool DestroyVirtualDisplay(DisplayHandle display_handle);
+                                                    uint32_t height)
+      EXCLUDES(displays_mutex_);
+  bool DestroyVirtualDisplay(DisplayHandle display_handle)
+      EXCLUDES(displays_mutex_);
   uint32_t GetMaxVirtualDisplayCount();
 
-  auto GetDisplay(DisplayHandle display_handle) {
-    return displays_.count(display_handle) != 0
-               ? displays_[display_handle].get()
-               : nullptr;
-  }
+  using ConstDisplay = SharedScopeLockedResource<const HwcDisplay>;
+  using MutableDisplay = UniqueScopeLockedResource<HwcDisplay>;
 
-  auto &Displays() {
-    return displays_;
-  }
+  // HwcDisplay getters that wrap the display with a scope-locked mutex.
+  std::optional<ConstDisplay> GetConstDisplay(
+      DisplayHandle display_handle) const EXCLUDES(displays_mutex_);
+  std::optional<MutableDisplay> GetMutableDisplay(DisplayHandle display_handle)
+      EXCLUDES(displays_mutex_);
+
+  std::vector<DisplayHandle> GetDisplayHandles() const
+      EXCLUDES(displays_mutex_);
 
   auto &GetResMan() {
     return resource_manager_;
@@ -101,9 +107,9 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
     hotplug_event_queue_.Add(display_handle, display_status);
   }
 
-  void DetachClient(bool had_callback);
-  bool AttachClient();
-  void ReplayHotplugHdcpStatus();
+  void DetachClient(bool had_callback) EXCLUDES(displays_mutex_);
+  bool AttachClient() EXCLUDES(displays_mutex_);
+  void ReplayHotplugHdcpStatus() EXCLUDES(displays_mutex_);
 
   // PipelineToFrontendBindingInterface
   bool BindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) override;
@@ -137,21 +143,35 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
   };
 
   HwcDisplay::ConfigError SetActiveConfigs(
-      const std::vector<DesiredDisplayConfig> &desired_configs);
+      const std::vector<DesiredDisplayConfig> &desired_configs)
+      EXCLUDES(displays_mutex_);
 
   bool InitEarlyBootAnimation(HwcDisplay *display);
   void AbortEarlyBootAnimation();
-  void StartEarlyBootAnimation();
+  void StartEarlyBootAnimation() EXCLUDES(displays_mutex_);
   // Stops active EarlyBootAnimation playback and flushes any hotplug events
-  // deferred during playback. Must not be called while holding GetMainLock() or
-  // hotplug_mutex_.
-  void WaitForCompletionAndStopEarlyBootAnimation();
-  void StopEarlyBootAnimation();
+  // deferred during playback. Must not be called while holding GetMainLock(),
+  // hotplug_mutex_, or displays_mutex_.
+  void WaitForCompletionAndStopEarlyBootAnimation() EXCLUDES(displays_mutex_);
+  void StopEarlyBootAnimation() EXCLUDES(displays_mutex_);
 
  private:
   friend struct DrmHwcTest;
 
-  void LogRefreshRateChanges();
+  // HwcDisplay getters that require the caller to already hold a lock.
+  const HwcDisplay *GetConstDisplayLocked(DisplayHandle display_handle) const
+      REQUIRES_SHARED(displays_mutex_) {
+    const auto it = displays_.find(display_handle);
+    return it == displays_.end() ? nullptr : it->second.get();
+  }
+
+  HwcDisplay *GetMutableDisplayLocked(DisplayHandle display_handle)
+      REQUIRES(displays_mutex_) {
+    const auto it = displays_.find(display_handle);
+    return it == displays_.end() ? nullptr : it->second.get();
+  }
+
+  void LogRefreshRateChanges() EXCLUDES(displays_mutex_);
 
   // An additional layer to isolate the critical region for invoking hotplug
   // event callbacks from the main mutex.
@@ -164,13 +184,21 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
     Events RetrieveAndFlush();
 
    private:
-    Events events_;
+    Events events_ GUARDED_BY(mutex_);
     std::mutex mutex_;
   };
 
   ResourceManager resource_manager_;
-  std::map<DisplayHandle, std::unique_ptr<HwcDisplay>> displays_;
-  std::map<std::shared_ptr<DrmDisplayPipeline>, DisplayHandle> display_handles_;
+
+  // Protects displays_, display_handles_, last_display_handle_, and all
+  // displays in displays_.
+  mutable std::shared_mutex displays_mutex_;
+  std::map<DisplayHandle, std::unique_ptr<HwcDisplay>> displays_
+      GUARDED_BY(displays_mutex_);
+  std::map<std::shared_ptr<DrmDisplayPipeline>, DisplayHandle> display_handles_
+      GUARDED_BY(displays_mutex_);
+  DisplayHandle last_display_handle_ GUARDED_BY(displays_mutex_) =
+      kPrimaryDisplay;
 
   HotplugEventQueue hotplug_event_queue_;
   std::vector<DisplayHandle> displays_for_removal_list_;
@@ -178,9 +206,8 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
   void RequestHdcpNegotiation(DisplayHandle display_handle);
   bool IsHotplugHdcpDisplay(const HwcDisplay &display) const;
   void InvalidateMstHdcpType1CacheForPipeline(
-      const DrmDisplayPipeline &pipeline);
+      const DrmDisplayPipeline &pipeline) REQUIRES(displays_mutex_);
 
-  DisplayHandle last_display_handle_ = kPrimaryDisplay;
   // Outer lock acquired before GetMainLock() (dump_mutex_ -> GetMainLock()).
   std::mutex dump_mutex_;
   StatsTracker dump_stats_tracker_ GUARDED_BY(dump_mutex_);

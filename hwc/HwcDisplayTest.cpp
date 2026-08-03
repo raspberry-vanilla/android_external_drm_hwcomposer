@@ -590,6 +590,11 @@ struct HwcDisplayTest : public ::testing::Test {
   std::unique_ptr<HwcDisplay> test_display;
 };
 
+// TODO: GoogleTest wraps argument passed to ASSERT_* inside a helper type,
+//       which makes it diffcult for clang-tidy to follow. Create a helper
+//       macro to avoid this.
+// NOLINTBEGIN(bugprone-unchecked-optional-access)
+
 TEST_F(HwcDisplayTest, HeadlessPrimaryDisplayInitializationAndPowerModes) {
   HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
   display.SetPipeline(nullptr);
@@ -5288,19 +5293,20 @@ TEST_F(HwcDisplayTest,
   ASSERT_TRUE(hotplug_hwc.BindDisplay(internal_pipeline));
   ASSERT_TRUE(hotplug_hwc.BindDisplay(external_pipeline));
   hotplug_hwc.FinalizeDisplayBinding();
-  HwcDisplay* display = hotplug_hwc.GetDisplay(kExternalHandle);
-  ASSERT_NE(display, nullptr);
+  auto get_display_result = hotplug_hwc.GetMutableDisplay(kExternalHandle);
+  ASSERT_TRUE(get_display_result);
+  auto& display = get_display_result->Get();
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
-  ASSERT_EQ(display->SetPowerMode(HwcDisplay::PowerMode::kOn),
+  ASSERT_EQ(display.SetPowerMode(HwcDisplay::PowerMode::kOn),
             HwcDisplay::Error::kNone);
   ASSERT_FALSE(sink->GetCommitHistory().empty());
   EXPECT_EQ(sink->GetCommitHistory().back().front().content_protection,
             ContentProtection::kUndesired);
 
-  StageSingleDeviceLayer(*display);
+  StageSingleDeviceLayer(display);
   sink->ClearHistory();
-  ValidateAcceptAndPresent(*display);
+  ValidateAcceptAndPresent(display);
   ASSERT_FALSE(sink->GetCommitHistory().empty());
   EXPECT_EQ(sink->GetCommitHistory().back().front().content_protection,
             ContentProtection::kDesired);
@@ -5354,22 +5360,23 @@ TEST_F(HwcDisplayTest, ResetClientStatePreservesEarlyBootAnimationBrightness) {
       /*is_external=*/false);
   ASSERT_TRUE(hwc.BindDisplay(pipeline));
   hwc.FinalizeDisplayBinding();
-  HwcDisplay* primary = hwc.GetDisplay(kPrimaryDisplay);
-  ASSERT_NE(primary, nullptr);
 
   hwc.StartEarlyBootAnimation();
   ASSERT_TRUE(hwc.IsEarlyBootAnimationActive());
-  primary->ResetClientState();
+  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+  ASSERT_TRUE(get_display_result);
+  HwcDisplay& primary = get_display_result->Get();
+  primary.ResetClientState();
   hwc.StopEarlyBootAnimation();
 
-  ASSERT_NE(primary->GetCurrentConfig(), nullptr);
-  auto args = primary->CreateModesetCommit(primary->GetCurrentConfig()->id);
+  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+  auto args = primary.CreateModesetCommit(primary.GetCurrentConfig()->id);
   if (!args.has_value()) {
     ADD_FAILURE() << "Expected modeset commit args";
     return;
   }
   EXPECT_EQ(args->brightness_nits, kExpectedBootAnimNits);
-  if (!primary->HasBacklight()) {
+  if (!primary.HasBacklight()) {
     if (!args->brightness.has_value()) {
       ADD_FAILURE() << "Expected brightness fallback without sysfs backlight";
       return;
@@ -5894,5 +5901,7 @@ TEST_F(HwcDisplayTest, DisplayDecorationCapabilitiesAndLayerComposition) {
                                                      present_fence,
                                                      release_fences));
 }
+
+// NOLINTEND(bugprone-unchecked-optional-access)
 
 }  // namespace android::drm_hwcomposer

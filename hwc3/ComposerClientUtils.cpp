@@ -474,7 +474,6 @@ void DispatchLayerCommand(HwcDisplay& display, const LayerCommand& command,
     if (!display.DestroyLayer(command.layer)) {
       cmd_result_writer.AddError(hwc3::Error::kBadLayer);
     }
-
     return;
   }
 
@@ -731,19 +730,20 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   ATRACE_CALL();
 
   const int64_t display_handle = command.display;
-  HwcDisplay* display = hwc.GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto get_display_result = hwc.GetMutableDisplay(display_handle);
+  if (!get_display_result) {
     cmd_result_writer.AddError(hwc3::Error::kBadDisplay);
     return;
   }
+  HwcDisplay& display = get_display_result->Get();
 
   if (command.activeConfig) {
     ::android::drm_hwcomposer::QueuedConfigTiming unused_timing{};
     HwcDisplay::ConfigError
-        error = display->QueueConfig(command.activeConfig->configId,
-                                     ::android::drm_hwcomposer::
-                                         ResourceManager::GetTimeMonotonicNs(),
-                                     &unused_timing);
+        error = display.QueueConfig(command.activeConfig->configId,
+                                    ::android::drm_hwcomposer::ResourceManager::
+                                        GetTimeMonotonicNs(),
+                                    &unused_timing);
     if (error == HwcDisplay::kSeamlessNotAllowed) {
       ALOGE_IF(command.activeConfig->seamlessRequired,
                "Seamless modeset not possible with requested config=%d. "
@@ -751,7 +751,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
                "back to a blocking full modeset.",
                command.activeConfig->configId);
 
-      error = display->SetConfig(command.activeConfig->configId);
+      error = display.SetConfig(command.activeConfig->configId);
     }
     if (error != HwcDisplay::ConfigError::kNone) {
       ALOGE("Invalid desired mode: %d", static_cast<int32_t>(error));
@@ -782,29 +782,29 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   }
 
   for (const auto& layer_cmd : command.layers) {
-    DispatchLayerCommand(*display, layer_cmd, cmd_result_writer);
+    DispatchLayerCommand(display, layer_cmd, cmd_result_writer);
   }
   if (cmd_result_writer.HasError()) {
     return;
   }
 
   if (command.brightness) {
-    ExecuteSetDisplayBrightness(*display, *command.brightness,
+    ExecuteSetDisplayBrightness(display, *command.brightness,
                                 cmd_result_writer);
   }
   if (command.clientTarget) {
-    ExecuteSetDisplayClientTarget(*display, *command.clientTarget,
+    ExecuteSetDisplayClientTarget(display, *command.clientTarget,
                                   cmd_result_writer);
   }
   if (command.virtualDisplayOutputBuffer) {
-    ExecuteSetDisplayOutputBuffer(*display, *command.virtualDisplayOutputBuffer,
+    ExecuteSetDisplayOutputBuffer(display, *command.virtualDisplayOutputBuffer,
                                   cmd_result_writer);
   }
 
   std::optional<std::array<float, kCtmSize>> ctm = AidlToColorTransformMatrix(
       command.colorTransformMatrix);
   if (ctm) {
-    display->SetColorTransformMatrix(ctm.value());
+    display.SetColorTransformMatrix(ctm.value());
   }
 
   bool shall_present_now = false;
@@ -812,7 +812,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   DisplayChanges changes{};
   if (command.validateDisplay || command.presentOrValidateDisplay) {
     auto [changed_layers,
-          punch_out_layers] = display->ValidateStagedComposition();
+          punch_out_layers] = display.ValidateStagedComposition();
     for (auto [layer_id, composition_type] : changed_layers) {
       changes.AddLayerCompositionChange(command.display, layer_id,
                                         ToAidlComposition(composition_type));
@@ -822,12 +822,12 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
     }
     cmd_result_writer.AddChanges(changes);
 
-    if (display->HasHdrOutput()) {
+    if (display.HasHdrOutput()) {
       std::vector<DisplayLuts::LayerLut> layer_luts;
       constexpr int32_t kLutSize = ColorUtil::kHdrBoostLut.size();
       const SharedFd& lut_fd = GetCachedHdrBoostLutFd();
       if (lut_fd) {
-        for (auto& [layer_id, layer] : display->layers()) {
+        for (auto& [layer_id, layer] : display.layers()) {
           if (layer.GetLayerData().transfer_func == TransferFunction::kPq) {
             int dup_fd = DupFd(lut_fd);
             if (dup_fd >= 0) {
@@ -856,7 +856,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
       }
     }
 
-    auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
+    auto hwc3_display = DrmHwcThree::GetHwc3Display(display);
     hwc.ClearMustValidateDisplay(display_handle);
     hwc3_display->desired_present_time = AidlToPresentTimeNs(
         command.expectedPresentTime);
@@ -864,7 +864,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
 
   if (command.presentOrValidateDisplay) {
     auto result = PresentOrValidate::Result::Validated;
-    if (!display->NeedsClientLayerUpdate() && !changes.HasAnyChanges()) {
+    if (!display.NeedsClientLayerUpdate() && !changes.HasAnyChanges()) {
       ALOGV("Skipping SF roundtrip for display %" PRId64, display_handle);
       result = PresentOrValidate::Result::Presented;
       shall_present_now = true;
@@ -873,11 +873,11 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   }
 
   if (command.acceptDisplayChanges) {
-    display->AcceptValidatedComposition();
+    display.AcceptValidatedComposition();
   }
 
   if (command.presentDisplay || shall_present_now) {
-    auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
+    auto hwc3_display = DrmHwcThree::GetHwc3Display(display);
     if (hwc.GetMustValidateDisplay(display_handle)) {
       cmd_result_writer.AddError(hwc3::Error::kNotValidated);
       return;
@@ -885,9 +885,9 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
 
     ::android::drm_hwcomposer::SharedFd present_fence;
     std::vector<HwcDisplay::ReleaseFence> release_fences;
-    bool ret = display->PresentStagedComposition(hwc3_display
-                                                     ->desired_present_time,
-                                                 present_fence, release_fences);
+    bool ret = display
+                   .PresentStagedComposition(hwc3_display->desired_present_time,
+                                             present_fence, release_fences);
 
     if (!ret) {
       cmd_result_writer.AddError(hwc3::Error::kBadDisplay);

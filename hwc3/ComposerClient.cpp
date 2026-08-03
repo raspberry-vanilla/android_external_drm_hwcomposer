@@ -190,19 +190,17 @@ ndk::ScopedAStatus ComposerClient::createLayer(int64_t display_handle,
                                                int32_t /*buffer_slot_count*/,
                                                int64_t* layer_id) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-  HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  auto& display = display_get_result->Get();
+  auto hwc3display = DrmHwcThree::GetHwc3Display(display);
+
+  if (!display.CreateLayer(hwc3display->next_layer_id)) {
     return ToBinderStatus(hwc3::Error::kBadDisplay);
   }
-
-  auto hwc3display = DrmHwcThree::GetHwc3Display(*display);
-
-  if (!display->CreateLayer(hwc3display->next_layer_id)) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
-
   *layer_id = hwc3display->next_layer_id;
   hwc3display->next_layer_id++;
 
@@ -232,16 +230,15 @@ ndk::ScopedAStatus ComposerClient::createVirtualDisplay(
 ndk::ScopedAStatus ComposerClient::destroyLayer(int64_t display_handle,
                                                 int64_t layer_id) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  if (!display->DestroyLayer(layer_id)) {
+  auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  auto& display = display_get_result->Get();
+  if (!display.DestroyLayer(layer_id)) {
     return ToBinderStatus(hwc3::Error::kBadLayer);
   }
-
   return ToBinderStatus(hwc3::Error::kNone);
 }
 
@@ -249,18 +246,14 @@ ndk::ScopedAStatus ComposerClient::destroyVirtualDisplay(
     int64_t display_handle) {
   DEBUG_FUNC();
   std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  auto* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+
+  if (!hwc_->GetConstDisplay(display_handle))
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+
   if (!hwc_->DestroyVirtualDisplay(display_handle)) {
     return ToBinderStatus(hwc3::Error::kBadParameter);
   }
   return ndk::ScopedAStatus::ok();
-}
-
-HwcDisplay* ComposerClient::GetDisplay(int64_t display_handle) {
-  return hwc_->GetDisplay(static_cast<DisplayHandle>(display_handle));
 }
 
 ndk::ScopedAStatus ComposerClient::executeCommands(
@@ -313,13 +306,13 @@ ndk::ScopedAStatus ComposerClient::executeCommands(
 ndk::ScopedAStatus ComposerClient::getActiveConfig(int64_t display_handle,
                                                    int32_t* config_id) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  const HwcDisplayConfig* config = display->GetLastRequestedConfig();
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  const auto& display = display_get_result->Get();
+  const HwcDisplayConfig* config = display.GetLastRequestedConfig();
   if (config == nullptr) {
     return ToBinderStatus(hwc3::Error::kBadConfig);
   }
@@ -332,15 +325,15 @@ ndk::ScopedAStatus ComposerClient::getColorModes(
     int64_t display_handle, std::vector<AidlColorMode>* color_modes) {
   DEBUG_FUNC();
   std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  for (const auto& mode : display->GetColorModes()) {
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  const auto& display = display_get_result->Get();
+  for (const auto& mode : display.GetColorModes()) {
     color_modes->emplace_back(static_cast<AidlColorMode>(mode));
   }
-
   return ndk::ScopedAStatus::ok();
 }
 
@@ -368,17 +361,16 @@ ndk::ScopedAStatus ComposerClient::getDisplayAttribute(
   const auto configuration_get_result =
       [display_handle, config_id,
        this]() -> std::variant<hwc3::Error, DisplayConfiguration> {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-
-    const HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr)
+    auto display_get_result = hwc_->GetConstDisplay(display_handle);
+    if (!display_get_result)
       return hwc3::Error::kBadDisplay;
+    const auto& display = display_get_result->Get();
 
-    const auto* config = display->GetConfig(config_id);
+    const auto* config = display.GetConfig(config_id);
     if (config == nullptr)
       return hwc3::Error::kBadConfig;
 
-    const auto bounds = display->GetDisplayBoundsMm();
+    const auto bounds = display.GetDisplayBoundsMm();
     return HwcDisplayConfigToAidlConfiguration(/*width =*/bounds.first,
                                                /*height =*/bounds.second,
                                                *config);
@@ -425,17 +417,18 @@ ndk::ScopedAStatus ComposerClient::getDisplayCapabilities(
     int64_t display_handle, std::vector<DisplayCapability>* caps) {
   DEBUG_FUNC();
   std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+  const auto& display = display_get_result->Get();
 
   // Skip color transform altogether if device/drm cannot support it, or if
   // hardware can fully process it.
-  if (display->SkipsClientColorTransform()) {
+  if (display.SkipsClientColorTransform()) {
     caps->emplace_back(DisplayCapability::SKIP_CLIENT_COLOR_TRANSFORM);
   }
-  if (display->HasBacklight()) {
+  if (display.HasBacklight()) {
     caps->emplace_back(DisplayCapability::BRIGHTNESS);
   }
   return ndk::ScopedAStatus::ok();
@@ -444,13 +437,13 @@ ndk::ScopedAStatus ComposerClient::getDisplayCapabilities(
 ndk::ScopedAStatus ComposerClient::getDisplayConfigs(
     int64_t display_handle, std::vector<int32_t>* out_configs) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  for (const auto& config : display->GetDisplayConfigs()) {
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  const auto& display = display_get_result->Get();
+  for (const auto& config : display.GetDisplayConfigs()) {
     out_configs->push_back(config.id);
   }
   return ndk::ScopedAStatus::ok();
@@ -460,12 +453,13 @@ ndk::ScopedAStatus ComposerClient::getDisplayConnectionType(
     int64_t display_handle, DisplayConnectionType* type) {
   DEBUG_FUNC();
   std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  switch (display->GetDisplayType()) {
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  const auto& display = display_get_result->Get();
+  switch (display.GetDisplayType()) {
     case HwcDisplay::DisplayType::kVirtual:
       return ToBinderStatus(hwc3::Error::kBadDisplay);
     case HwcDisplay::DisplayType::kInternal:
@@ -481,14 +475,18 @@ ndk::ScopedAStatus ComposerClient::getDisplayConnectionType(
 ndk::ScopedAStatus ComposerClient::getDisplayIdentificationData(
     int64_t display_handle, DisplayIdentification* id) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  id->port = static_cast<int8_t>(display->GetPort());
-  id->data = display->GetRawEdid();
+  // HwcDisplay::GetRawEdid() reads pipeline connector states and thus must be
+  // guarded by the main lock.
+  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
+
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  const auto& display = display_get_result->Get();
+  id->port = static_cast<int8_t>(display.GetPort());
+  id->data = display.GetRawEdid();
   if (id->data.empty()) {
     return ToBinderStatus(hwc3::Error::kUnsupported);
   }
@@ -498,33 +496,33 @@ ndk::ScopedAStatus ComposerClient::getDisplayIdentificationData(
 ndk::ScopedAStatus ComposerClient::getDisplayName(int64_t display_handle,
                                                   std::string* name) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
-    return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  *name = display->GetDisplayName();
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  const auto& display = display_get_result->Get();
+  *name = display.GetDisplayName();
   return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus ComposerClient::getDisplayVsyncPeriod(
     int64_t display_handle, int32_t* vsync_period) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+  const auto& display = display_get_result->Get();
 
   // getDisplayVsyncPeriod should return the vsync period of the config that
   // is currently committed to the kernel. If a config change is pending due to
   // setActiveConfigWithConstraints, return the pre-change vsync period. If the
   // current config was invalidated during link-status recovery, fall back to
   // the last requested config.
-  const HwcDisplayConfig* config = display->GetCurrentConfig();
+  const HwcDisplayConfig* config = display.GetCurrentConfig();
   if (config == nullptr) {
-    config = display->GetLastRequestedConfig();
+    config = display.GetLastRequestedConfig();
   }
   if (config == nullptr) {
     return ToBinderStatus(hwc3::Error::kBadConfig);
@@ -561,11 +559,12 @@ ndk::ScopedAStatus ComposerClient::getDisplayPhysicalOrientation(
       [display_handle, this]() -> std::variant<hwc3::Error, PanelOrientation> {
     std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-    const HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr)
+    auto display_get_result = hwc_->GetConstDisplay(display_handle);
+    if (!display_get_result)
       return hwc3::Error::kBadDisplay;
 
-    return display->getDisplayPhysicalOrientation().value_or(
+    const auto& display = display_get_result->Get();
+    return display.getDisplayPhysicalOrientation().value_or(
         PanelOrientation::kModePanelOrientationNormal);
   }();
 
@@ -600,15 +599,14 @@ ndk::ScopedAStatus ComposerClient::getDisplayPhysicalOrientation(
 ndk::ScopedAStatus ComposerClient::getHdrCapabilities(int64_t display_handle,
                                                       HdrCapabilities* caps) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  display->GetHdrCapabilities(&caps->types, &caps->maxLuminance,
-                              &caps->maxAverageLuminance, &caps->minLuminance);
-
+  const auto& display = display_get_result->Get();
+  display.GetHdrCapabilities(&caps->types, &caps->maxLuminance,
+                             &caps->maxAverageLuminance, &caps->minLuminance);
   return ndk::ScopedAStatus::ok();
 }
 
@@ -628,20 +626,19 @@ ndk::ScopedAStatus ComposerClient::getPerFrameMetadataKeys(
 ndk::ScopedAStatus ComposerClient::getReadbackBufferAttributes(
     int64_t display_handle, ReadbackBufferAttributes* attrs) {
   DEBUG_FUNC();
-  {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
+  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-    const HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr)
-      return ToBinderStatus(hwc3::Error::kBadDisplay);
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
 
-    const auto readback_attrs = display->GetWritebackBufferAttributes();
-    if (!readback_attrs)
-      return ToBinderStatus(hwc3::Error::kUnsupported);
+  const auto& display = display_get_result->Get();
+  const auto readback_attrs = display.GetWritebackBufferAttributes();
+  if (!readback_attrs)
+    return ToBinderStatus(hwc3::Error::kUnsupported);
 
-    attrs->format = ToPixelFormat(readback_attrs->format);
-    attrs->dataspace = ToDataspace(readback_attrs->colorspace);
-  }
+  attrs->format = ToPixelFormat(readback_attrs->format);
+  attrs->dataspace = ToDataspace(readback_attrs->colorspace);
 
   return ndk::ScopedAStatus::ok();
 }
@@ -652,15 +649,17 @@ ndk::ScopedAStatus ComposerClient::getReadbackBufferFence(
 
   *acquire_fence = ndk::ScopedFileDescriptor(-1);
 
-  std::unique_lock lock(hwc_->GetResMan().GetMainLock());
+  // HwcDisplay::TakeWritebackBufferFence() resets HwcWriteback, which may
+  // unbind a shared DRM writeback connector guarded by GetMainLock().
+  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-  HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+  auto& display = display_get_result->Get();
 
   ::android::drm_hwcomposer::SharedFd fence = display
-                                                  ->TakeWritebackBufferFence();
+                                                  .TakeWritebackBufferFence();
   if (!fence) {
     ALOGE("ComposerClient: Failed to get readback buffer fence");
     return ToBinderStatus(hwc3::Error::kUnsupported);
@@ -682,12 +681,12 @@ ndk::ScopedAStatus ComposerClient::getRenderIntents(
 
   std::vector<::android::ui::RenderIntent> display_intents;
   {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-    const HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr) {
+    auto display_get_result = hwc_->GetConstDisplay(display_handle);
+    if (!display_get_result)
       return ToBinderStatus(hwc3::Error::kBadDisplay);
-    }
-    display_intents = display->GetRenderIntents(
+
+    const auto& display = display_get_result->Get();
+    display_intents = display.GetRenderIntents(
         static_cast<::android::drm_hwcomposer::ColorMode>(mode));
   }
 
@@ -695,19 +694,15 @@ ndk::ScopedAStatus ComposerClient::getRenderIntents(
   for (auto intent : display_intents) {
     intents->emplace_back(static_cast<AidlRenderIntent>(intent));
   }
-
   return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus ComposerClient::getSupportedContentTypes(
     int64_t display_handle, std::vector<ContentType>* types) {
   DEBUG_FUNC();
-  {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-    const HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr)
-      return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+
+  if (!hwc_->GetConstDisplay(display_handle))
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
 
   // Support for ContentType is not implemented.
   types->clear();
@@ -719,12 +714,12 @@ ndk::ScopedAStatus ComposerClient::getDisplayDecorationSupport(
     std::optional<common::DisplayDecorationSupport>* support_struct) {
   DEBUG_FUNC();
   std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+  const auto& display = display_get_result->Get();
 
-  const auto decor_support = display->GetDisplayDecorationSupport();
+  const auto decor_support = display.GetDisplayDecorationSupport();
   if (!decor_support) {
     support_struct->reset();
     return ToBinderStatus(hwc3::Error::kUnsupported);
@@ -788,13 +783,13 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
   hwc_->WaitForCompletionAndStopEarlyBootAnimation();
 
   std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+  auto& display = display_get_result->Get();
 
-  const HwcDisplayConfig* current_config = display->GetCurrentConfig();
-  const HwcDisplayConfig* next_config = display->GetConfig(config);
+  const HwcDisplayConfig* current_config = display.GetCurrentConfig();
+  const HwcDisplayConfig* next_config = display.GetConfig(config);
   const bool same_resolution = current_config != nullptr &&
                                next_config != nullptr &&
                                current_config->mode.SameSize(next_config->mode);
@@ -803,17 +798,17 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
    * https://source.android.com/docs/core/graphics/framebuffer-mgmt
    */
   if (!same_resolution) {
-    auto& client_layer = display->GetClientLayer();
+    auto& client_layer = display.GetClientLayer();
     std::shared_ptr<GrallocBufferCache>
-        buffer_cache = GetBufferCache(*display, client_layer);
+        buffer_cache = GetBufferCache(display, client_layer);
     buffer_cache->ClearSlots();
   }
 
   // Always try to queue a seamless commit to reduce jank and flicker artifacts.
   // Fall-back to a full blocking commit otherwise.
   ::android::drm_hwcomposer::QueuedConfigTiming timing{};
-  auto error = display->QueueConfig(config, constraints.desiredTimeNanos,
-                                    &timing);
+  auto error = display.QueueConfig(config, constraints.desiredTimeNanos,
+                                   &timing);
   if (error == HwcDisplay::kNone) {
     timeline->newVsyncAppliedTimeNanos = timing.new_vsync_time_ns;
     timeline->refreshTimeNanos = timing.refresh_time_ns;
@@ -824,7 +819,7 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
              "back to a blocking full modeset.",
              config);
 
-    error = display->SetConfig(config);
+    error = display.SetConfig(config);
     timeline->newVsyncAppliedTimeNanos = ::android::drm_hwcomposer::
         ResourceManager::GetTimeMonotonicNs();
     timeline->refreshRequired = false;
@@ -899,11 +894,9 @@ ndk::ScopedAStatus ComposerClient::getPreferredBootDisplayConfig(
 ndk::ScopedAStatus ComposerClient::setAutoLowLatencyMode(int64_t display_handle,
                                                          bool /*on*/) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+
+  if (!hwc_->GetConstDisplay(display_handle))
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
   return ToBinderStatus(hwc3::Error::kUnsupported);
 }
@@ -939,15 +932,14 @@ ndk::ScopedAStatus ComposerClient::setColorMode(int64_t display_handle,
   }
 
   {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-
-    HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr)
+    auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+    if (!display_get_result)
       return ToBinderStatus(hwc3::Error::kBadDisplay);
 
-    display->SetColorMode(static_cast<::android::drm_hwcomposer::ColorMode>(
-                              mode),
-                          static_cast<::android::ui::RenderIntent>(intent));
+    auto& display = display_get_result->Get();
+    display.SetColorMode(static_cast<::android::drm_hwcomposer::ColorMode>(
+                             mode),
+                         static_cast<::android::ui::RenderIntent>(intent));
   }
   return ToBinderStatus(hwc3::Error::kNone);
 }
@@ -955,16 +947,13 @@ ndk::ScopedAStatus ComposerClient::setColorMode(int64_t display_handle,
 ndk::ScopedAStatus ComposerClient::setContentType(int64_t display_handle,
                                                   ContentType type) {
   DEBUG_FUNC();
-  {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-    const HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr)
-      return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  if (type == ContentType::NONE) {
+  if (!hwc_->GetConstDisplay(display_handle))
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+
+  if (type == ContentType::NONE)
     return ndk::ScopedAStatus::ok();
-  }
+
   return ToBinderStatus(hwc3::Error::kUnsupported);
 }
 
@@ -1020,9 +1009,8 @@ ndk::ScopedAStatus ComposerClient::setPowerMode(int64_t display_handle,
   if (hwc_mode == HwcDisplay::PowerMode::kOff) {
     commit_required = true;
   } else {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-    HwcDisplay* display = GetDisplay(display_handle);
-    if (display != nullptr && !display->GetDisplayEnabled()) {
+    auto display_get_result = hwc_->GetConstDisplay(display_handle);
+    if (display_get_result && !display_get_result->Get().GetDisplayEnabled()) {
       commit_required = true;
     }
   }
@@ -1032,13 +1020,16 @@ ndk::ScopedAStatus ComposerClient::setPowerMode(int64_t display_handle,
   }
 
   {
+    // HwcDisplay::SetPowerMode() may writes to pipeline connector states and
+    // thus requires the main lock.
     std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-    HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr)
+    auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+    if (!display_get_result)
       return ToBinderStatus(hwc3::Error::kBadDisplay);
 
-    auto err = display->SetPowerMode(hwc_mode);
+    auto& display = display_get_result->Get();
+    auto err = display.SetPowerMode(hwc_mode);
     return ToBinderStatus(DisplayToAidlError(err));
   }
 }
@@ -1049,12 +1040,12 @@ ndk::ScopedAStatus ComposerClient::setReadbackBuffer(
   DEBUG_FUNC();
   std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-  HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+  auto& display = display_get_result->Get();
 
-  if (display->GetDisplayType() == HwcDisplay::DisplayType::kVirtual) {
+  if (display.GetDisplayType() == HwcDisplay::DisplayType::kVirtual) {
     return ToBinderStatus(hwc3::Error::kUnsupported);
   }
 
@@ -1083,11 +1074,11 @@ ndk::ScopedAStatus ComposerClient::setReadbackBuffer(
 
   HwcLayer::Buffer buffer{
       .bi = bi.value(),
-      .fb = std::static_pointer_cast<IDrmFbIdHandle>(ImportFb(*display, *bi)),
+      .fb = std::static_pointer_cast<IDrmFbIdHandle>(ImportFb(display, *bi)),
       .fence = ::android::drm_hwcomposer::MakeSharedFd(
           ::android::drm_hwcomposer::DupFd(release_fence_in.get())),
   };
-  if (!display->SetWritebackBuffer(buffer)) {
+  if (!display.SetWritebackBuffer(buffer)) {
     ALOGE("ComposerClient: Failed to set writeback buffer");
     return ToBinderStatus(hwc3::Error::kUnsupported);
   }
@@ -1098,14 +1089,13 @@ ndk::ScopedAStatus ComposerClient::setReadbackBuffer(
 ndk::ScopedAStatus ComposerClient::setVsyncEnabled(int64_t display_handle,
                                                    bool enabled) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-  HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
 
-  display->SetVsyncCallbacksEnabled(enabled);
+  auto& display = display_get_result->Get();
+  display.SetVsyncCallbacksEnabled(enabled);
   return ndk::ScopedAStatus::ok();
 }
 
@@ -1140,15 +1130,14 @@ ndk::ScopedAStatus ComposerClient::getDisplayConfigurations(
     int64_t display_handle, int32_t /*max_frame_interval_ns*/,
     std::vector<DisplayConfiguration>* configurations) {
   DEBUG_FUNC();
-  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
 
-  const HwcDisplay* display = GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto display_get_result = hwc_->GetConstDisplay(display_handle);
+  if (!display_get_result)
     return ToBinderStatus(hwc3::Error::kBadDisplay);
-  }
+  const auto& display = display_get_result->Get();
 
-  const auto bounds = display->GetDisplayBoundsMm();
-  for (const auto& config : display->GetDisplayConfigs()) {
+  const auto bounds = display.GetDisplayBoundsMm();
+  for (const auto& config : display.GetDisplayConfigs()) {
     configurations->push_back(
         HwcDisplayConfigToAidlConfiguration(/*width =*/bounds.first,
                                             /*height =*/bounds.second, config));
@@ -1179,15 +1168,16 @@ ndk::ScopedAStatus ComposerClient::startHdcpNegotiation(
   bool success = false;
   {
     std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-
-    HwcDisplay* display = GetDisplay(display_handle);
-    if (display == nullptr) {
+    auto display_get_result = hwc_->GetMutableDisplay(display_handle);
+    if (!display_get_result) {
       hwc_->NotifyHdcpErrorToClient(display_handle);
       return ToBinderStatus(hwc3::Error::kBadDisplay);
     }
 
     hwc_->PrepareExplicitHdcpStart(display_handle);
-    success = display->StartHdcp();
+
+    auto& display = display_get_result->Get();
+    success = display.StartHdcp();
     if (!success) {
       hwc_->NotifyHdcpErrorToClient(display_handle);
       return ToBinderStatus(hwc3::Error::kUnsupported);
@@ -1196,27 +1186,33 @@ ndk::ScopedAStatus ComposerClient::startHdcpNegotiation(
     /* Request to start HDCP on MST displays should be propagated to all other
      * MST displays as well.
      */
-    auto* connector = display->GetPipe().connector
-                          ? display->GetPipe().connector->Get()
+    auto* connector = display.GetPipe().connector
+                          ? display.GetPipe().connector->Get()
                           : nullptr;
     if (connector != nullptr && connector->IsMst()) {
       auto base_id = connector->GetPhysicalPortBaseId();
       if (base_id.has_value()) {
-        for (const auto& [handle, other_display] : hwc_->Displays()) {
-          if (other_display && other_display.get() != display) {
-            auto* other_connector = other_display->GetPipe().connector
-                                        ? other_display->GetPipe()
-                                              .connector->Get()
-                                        : nullptr;
-            if (other_connector != nullptr && other_connector->IsConnected() &&
-                other_connector->IsMst()) {
-              auto other_base_id = other_connector->GetPhysicalPortBaseId();
-              if (other_base_id.has_value() && other_base_id == base_id) {
-                ALOGI("Propagating HDCP start to MST display with handle: %d",
-                      static_cast<int>(handle));
-                hwc_->PrepareExplicitHdcpStart(handle);
-                success &= other_display->StartHdcp();
-              }
+        for (const auto& handle : hwc_->GetDisplayHandles()) {
+          if (handle == display_handle) {
+            continue;
+          }
+          auto other_display_get_result = hwc_->GetMutableDisplay(handle);
+          if (!other_display_get_result) {
+            continue;
+          }
+
+          auto& other_display = other_display_get_result->Get();
+          auto* other_connector = other_display.GetPipe().connector
+                                      ? other_display.GetPipe().connector->Get()
+                                      : nullptr;
+          if (other_connector != nullptr && other_connector->IsConnected() &&
+              other_connector->IsMst()) {
+            auto other_base_id = other_connector->GetPhysicalPortBaseId();
+            if (other_base_id.has_value() && other_base_id == base_id) {
+              ALOGI("Propagating HDCP start to MST display with handle: %d",
+                    static_cast<int>(handle));
+              hwc_->PrepareExplicitHdcpStart(handle);
+              success &= other_display.StartHdcp();
             }
           }
         }

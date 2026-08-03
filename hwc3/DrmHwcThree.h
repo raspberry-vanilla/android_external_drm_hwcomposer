@@ -88,10 +88,6 @@ class DrmHwcThree : public ::android::drm_hwcomposer::DrmHwc {
   void ClearMustValidateDisplay(
       ::android::drm_hwcomposer::DisplayHandle display_handle);
 
-  auto& GetDisplays() {
-    return Displays();
-  }
-
  private:
   [[nodiscard]] std::shared_ptr<IComposerCallback> GetCallback() const;
 

@@ -58,7 +58,6 @@
 #include <string>
 #include <vector>
 
-#include "hwc/HwcDisplay.h"
 #include "hwc/HwcLayer.h"
 #include "hwc3/ClientDestroySync.h"
 
@@ -67,7 +66,6 @@ using AidlNativeHandle = aidl::android::hardware::common::NativeHandle;
 
 namespace android::drm_hwcomposer {
 class StatsPoller;
-class HwcDisplay;
 }  // namespace android::drm_hwcomposer
 
 namespace aidl::android::hardware::graphics::composer3 {
@@ -220,8 +218,6 @@ class ComposerClient : public BnComposerClient {
 
   hwc3::Error SetActiveConfigs(
       const std::vector<DesiredConfig>& desired_configs);
-
-  ::android::drm_hwcomposer::HwcDisplay* GetDisplay(int64_t display_handle);
 
   std::shared_ptr<DrmHwcThree> hwc_;
   std::weak_ptr<::android::drm_hwcomposer::ClientDestroySync>
