@@ -61,11 +61,11 @@ auto ToDataspace(::android::drm_hwcomposer::HwcColorspace colorspace)
 auto ToAlphaInterpretation(::android::drm_hwcomposer::AlphaInterpretation alpha)
     -> common::AlphaInterpretation;
 
-auto ImportFb(const ::android::drm_hwcomposer::HwcDisplay* display,
+auto ImportFb(const ::android::drm_hwcomposer::HwcDisplay& display,
               ::android::drm_hwcomposer::BufferInfo& bi)
     -> std::shared_ptr<::android::drm_hwcomposer::DrmFbIdHandle>;
 
-auto GetBufferCache(::android::drm_hwcomposer::HwcDisplay* parent,
+auto GetBufferCache(const ::android::drm_hwcomposer::HwcDisplay& parent,
                     ::android::drm_hwcomposer::HwcLayer& layer)
     -> std::shared_ptr<::android::drm_hwcomposer::GrallocBufferCache>;
 

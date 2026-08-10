@@ -805,7 +805,7 @@ ndk::ScopedAStatus ComposerClient::setActiveConfigWithConstraints(
   if (!same_resolution) {
     auto& client_layer = display->GetClientLayer();
     std::shared_ptr<GrallocBufferCache>
-        buffer_cache = GetBufferCache(display, client_layer);
+        buffer_cache = GetBufferCache(*display, client_layer);
     buffer_cache->ClearSlots();
   }
 
@@ -1083,7 +1083,7 @@ ndk::ScopedAStatus ComposerClient::setReadbackBuffer(
 
   HwcLayer::Buffer buffer{
       .bi = bi.value(),
-      .fb = std::static_pointer_cast<IDrmFbIdHandle>(ImportFb(display, *bi)),
+      .fb = std::static_pointer_cast<IDrmFbIdHandle>(ImportFb(*display, *bi)),
       .fence = ::android::drm_hwcomposer::MakeSharedFd(
           ::android::drm_hwcomposer::DupFd(release_fence_in.get())),
   };
