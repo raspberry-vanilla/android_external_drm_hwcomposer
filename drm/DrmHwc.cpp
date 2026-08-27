@@ -979,8 +979,8 @@ bool DrmHwc::InitEarlyBootAnimation(HwcDisplay *display) {
 void DrmHwc::AbortEarlyBootAnimation() {
   boot_animation_display_ = nullptr;
   if (boot_animation_) {
-    boot_animation_->Stop();
     boot_animation_.reset();
+    Properties::SetEarlyBootAnimationCompleted(true);
   }
 }
 
