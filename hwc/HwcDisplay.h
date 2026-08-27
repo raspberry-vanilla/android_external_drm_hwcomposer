@@ -414,9 +414,16 @@ class HwcDisplay : public ICompositorDisplay {
     boot_animation_state_ = state;
   }
 
+  // Retains an active early-boot-animation buffer guard until the first
+  // subsequent client frame commit is retired, or the display powers off or
+  // deinitializes.
+  void SetDeferredBootAnimCleanup(std::shared_ptr<void> cleanup);
+
  private:
   friend struct HwcDisplayTest;
 
+  void ClearDeferredBootAnimCleanup();
+  void WaitAndClearDeferredBootAnimCleanup();
   bool HasPhysicalConnector() const;
   std::optional<bool> ProbeHdcpType1Support();
   void ResolvePendingHdcpContentType();
@@ -529,6 +536,9 @@ class HwcDisplay : public ICompositorDisplay {
   bool is_virtual_;
   std::atomic<BootAnimationState> boot_animation_state_{
       BootAnimationState::kInactive};
+  std::shared_ptr<void> deferred_boot_anim_cleanup_;
+  SharedFd deferred_boot_anim_retire_fence_;
+  bool await_boot_anim_replacement_commit_ = false;
 
   std::map<ILayerId, HwcLayer> layers_;
   HwcLayer client_layer_;

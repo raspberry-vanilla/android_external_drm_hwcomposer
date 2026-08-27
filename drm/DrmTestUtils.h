@@ -38,6 +38,7 @@
 #include "backend/Backend.h"
 #include "backend/GenericBackend.h"
 #include "bufferinfo/BufferInfo.h"
+#include "bufferinfo/BufferInfoGetter.h"
 #include "drm/AtomicCommitSink.h"
 #include "drm/AtomicStateManager.h"
 #include "drm/CommitStatus.h"
@@ -105,7 +106,7 @@ constexpr uint32_t kFakeFbBaseId = 500;
 constexpr uint32_t kFakeBlobBaseId = 1000;
 constexpr uint32_t kFakeConnectorMmWidth = 500;
 constexpr uint32_t kFakeConnectorMmHeight = 300;
-constexpr uint32_t kFakeBytesPerPixel = 4;
+constexpr uint32_t kFakeBitsPerByte = 8;
 
 inline void InitFakeDrmProperty(DrmProperty& prop, uint32_t obj_id,
                                 uint32_t prop_id, const char* name,
@@ -984,11 +985,13 @@ class FakeDrmDevice : public DrmDevice {
     if (!allow_dumb_buffer_) {
       return std::nullopt;
     }
+    const uint32_t bytes_per_pixel = BufferInfoGetter::DrmFormatToBpp(format) /
+                                     kFakeBitsPerByte;
     BufferInfo bo{};
     bo.width = width;
     bo.height = height;
     bo.format = format;
-    bo.pitches[0] = width * kFakeBytesPerPixel;
+    bo.pitches[0] = width * bytes_per_pixel;
     bo.sizes[0] = bo.pitches[0] * height;
     int raw_fd = -1;
     if (std::FILE* tmp = std::tmpfile(); tmp != nullptr) {
@@ -998,6 +1001,15 @@ class FakeDrmDevice : public DrmDevice {
     }
     if (raw_fd >= 0 &&
         ftruncate(raw_fd, static_cast<off_t>(bo.sizes[0])) == 0) {
+      if (dumb_buffer_fill_byte_ != 0) {
+        std::vector<uint8_t> init_bytes(bo.sizes[0], dumb_buffer_fill_byte_);
+        if (pwrite(raw_fd, init_bytes.data(), init_bytes.size(), 0) !=
+            static_cast<ssize_t>(init_bytes.size())) {
+          close(raw_fd);
+          bo.prime_fds[0] = 1;
+          return bo;
+        }
+      }
       auto holder = std::make_shared<FakeDumbBufferFd>();
       holder->fd = MakeSharedFd(raw_fd);
       bo.prime_fds[0] = raw_fd;
@@ -1017,6 +1029,10 @@ class FakeDrmDevice : public DrmDevice {
 
   void SetAllowDumbBuffer(bool allow) {
     allow_dumb_buffer_ = allow;
+  }
+
+  void SetDumbBufferFillByte(uint8_t fill_byte) {
+    dumb_buffer_fill_byte_ = fill_byte;
   }
 
   FakeAtomicCommitSink* GetFakeAtomicCommitSink() const {
@@ -1347,6 +1363,7 @@ class FakeDrmDevice : public DrmDevice {
   mutable std::deque<uint32_t> blob_ids_;
   bool allow_blob_creation_ = true;
   bool allow_dumb_buffer_ = true;
+  uint8_t dumb_buffer_fill_byte_ = 0;
   FakeAtomicCommitSink* fake_sink_ = nullptr;
   FakeDrmFbImporter* fake_importer_ = nullptr;
   std::map<std::pair<uint32_t, std::string>, FakePropertyDef> fake_properties_;

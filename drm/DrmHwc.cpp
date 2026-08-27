@@ -964,7 +964,8 @@ bool DrmHwc::InitEarlyBootAnimation(HwcDisplay *display) {
       display->GetPipe().connector->Get()->IsExternal()) {
     return false;
   }
-  boot_animation_ = EarlyBootAnimation::CreateInstance(display);
+  boot_animation_ = EarlyBootAnimation::CreateInstance(display,
+                                                       &resource_manager_);
   boot_animation_display_ = boot_animation_ ? display : nullptr;
   if (!boot_animation_) {
     ALOGW(

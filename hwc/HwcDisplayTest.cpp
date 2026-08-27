@@ -40,6 +40,7 @@
 #include <android-base/file.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
+#include <sys/eventfd.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -60,6 +61,7 @@
 #include "drm/DrmTestUtils.h"
 #include "drm/ResourceManager.h"
 #include "drm/VSyncWorker.h"
+#include "early_animation/EarlyBootAnimation.h"
 #include "hwc/HwcBufferCache.h"
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
@@ -6713,6 +6715,134 @@ TEST_F(HwcDisplayTest,
   ASSERT_NE(display.GetCurrentConfig(), nullptr);
   EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
   EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
+}
+
+TEST_F(HwcDisplayTest,
+       DeferredBootAnimCleanupReleasesOnlyAfterReplacementFrameRetires) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+
+  auto spy_manager = std::make_unique<SpyAtomicStateManager>(pipeline.get());
+  SpyAtomicStateManager* spy_ptr = spy_manager.get();
+  pipeline->atomic_state_manager = std::move(spy_manager);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+
+  constexpr ILayerId kLayerId = 1;
+  ASSERT_TRUE(display.CreateLayer(kLayerId));
+  display.get_layer(kLayerId)->SetLayerProperties(
+      CreateFullScreenFhdLayerProperties(
+          std::make_shared<FakeFbIdHandle>(kTestFbId)));
+
+  constexpr int kDeferredGuardValue = 42;
+  auto guard = std::make_shared<int>(kDeferredGuardValue);
+  std::weak_ptr<int> weak_guard = guard;
+  display.SetDeferredBootAnimCleanup(std::move(guard));
+  EXPECT_FALSE(weak_guard.expired());
+
+  // ValidateStagedComposition must not release the front buffer guard before
+  // a client replacement commit has latched and retired.
+  (void)display.ValidateStagedComposition();
+  display.AcceptValidatedComposition();
+  EXPECT_FALSE(weak_guard.expired());
+
+  // First client frame (SF frame 0): returns a retire fence for the boot
+  // animation front buffer. The guard stays alive until that retire fence has
+  // been waited on.
+  const int efd0 = eventfd(1, 0);
+  ASSERT_GE(efd0, 0);
+  spy_ptr->SetNextPresentFence(MakeSharedFd(efd0));
+
+  SharedFd frame0_present_fence;
+  std::vector<HwcDisplay::ReleaseFence> frame0_release_fences;
+  ASSERT_TRUE(display.PresentStagedComposition(std::nullopt,
+                                               frame0_present_fence,
+                                               frame0_release_fences));
+  EXPECT_FALSE(weak_guard.expired());
+
+  // Subsequent frame (SF frame 1): WaitLastFrame() / retire fence wait runs at
+  // the start of PresentStagedComposition and releases the boot anim guard.
+  ValidateAcceptAndPresent(display);
+  EXPECT_TRUE(weak_guard.expired());
+}
+
+TEST_F(HwcDisplayTest,
+       DeferredBootAnimCleanupReleasesOnPowerOffWithoutSecondClientFrame) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+
+  constexpr int kPowerOffGuardValue = 7;
+  auto guard = std::make_shared<int>(kPowerOffGuardValue);
+  std::weak_ptr<int> weak_guard = guard;
+  display.SetDeferredBootAnimCleanup(std::move(guard));
+  EXPECT_FALSE(weak_guard.expired());
+
+  EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
+  EXPECT_TRUE(weak_guard.expired());
+}
+
+TEST_F(HwcDisplayTest, ResetClientStatePreservesEarlyBootAnimationLayer) {
+  TemporaryFile tf;
+  WriteValidRawAnimationFile(tf.fd);
+  ScopedTestProperty enable_prop("vendor.hwc.drm.bootanim.enable", "1");
+  ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "5000");
+  ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_TRUE(hwc.BindDisplay(pipeline));
+  hwc.FinalizeDisplayBinding();
+
+  hwc.StartEarlyBootAnimation();
+  ASSERT_TRUE(hwc.IsEarlyBootAnimationActive());
+
+  constexpr ILayerId kClientLayerId = 1;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result.has_value());
+    if (!get_display_result.has_value()) {
+      return;
+    }
+    HwcDisplay& primary = get_display_result->Get();
+    if (primary.get_layer(EarlyBootAnimation::kEarlyAnimLayerId) == nullptr) {
+      ASSERT_TRUE(primary.CreateLayer(EarlyBootAnimation::kEarlyAnimLayerId));
+    }
+    ASSERT_TRUE(primary.CreateLayer(kClientLayerId));
+
+    primary.ResetClientState();
+    EXPECT_EQ(primary.get_layer(kClientLayerId), nullptr);
+    EXPECT_NE(primary.get_layer(EarlyBootAnimation::kEarlyAnimLayerId),
+              nullptr);
+  }
+
+  hwc.StopEarlyBootAnimation();
+  ASSERT_FALSE(hwc.IsEarlyBootAnimationActive());
+
+  // Once the animation has stopped, ResetClientState() clears remaining layers.
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result.has_value());
+    if (!get_display_result.has_value()) {
+      return;
+    }
+    HwcDisplay& primary = get_display_result->Get();
+    primary.ResetClientState();
+    EXPECT_EQ(primary.get_layer(EarlyBootAnimation::kEarlyAnimLayerId),
+              nullptr);
+  }
 }
 
 }  // namespace android::drm_hwcomposer
