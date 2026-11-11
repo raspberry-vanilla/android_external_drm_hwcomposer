@@ -415,7 +415,7 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
     staged_power_mode_.reset();
     link_recovery_modeset_required_ = false;
     defer_commits_until_power_on_ = false;
-    hwc_->LogRefreshRateChanges();
+    hwc_->QueueLogRefreshRateChanges();
     return ConfigError::kNone;
   }
 
@@ -429,7 +429,7 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
     if (vsync_worker_) {
       vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
     }
-    hwc_->LogRefreshRateChanges();
+    hwc_->QueueLogRefreshRateChanges();
     return ConfigError::kNone;
   }
 
@@ -471,7 +471,7 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
   if (vsync_worker_) {
     vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
   }
-  hwc_->LogRefreshRateChanges();
+  hwc_->QueueLogRefreshRateChanges();
   hwc_->SendRefreshEventToClient(handle_);
   return ConfigError::kNone;
 }
@@ -519,7 +519,7 @@ auto HwcDisplay::QueueConfig(ConfigId config, int64_t desired_time,
   // Enable vsync events until the mode has been applied.
   vsync_worker_->SetVsyncTimestampTracking(true);
 
-  hwc_->LogRefreshRateChanges();
+  hwc_->QueueLogRefreshRateChanges();
   return ConfigError::kNone;
 }
 

@@ -33,6 +33,7 @@
 #include "hwc/HwcDisplayConfigs.h"
 #include "stats/DisplayRefreshRatesChangedAtomReporter.h"
 #include "stats/Stats.h"
+#include "utils/Threading.h"
 
 namespace android::drm_hwcomposer {
 
@@ -127,7 +128,7 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
       std::shared_ptr<DrmDisplayPipeline> pipeline) override;
 
   // Should be done for all successful modesets (full and seamless).
-  void LogRefreshRateChanges();
+  void QueueLogRefreshRateChanges();
 
   struct DesiredDisplayConfig {
     DisplayHandle display_id;
@@ -149,6 +150,8 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
 
  private:
   friend struct DrmHwcTest;
+
+  void LogRefreshRateChanges();
 
   // An additional layer to isolate the critical region for invoking hotplug
   // event callbacks from the main mutex.
@@ -184,6 +187,8 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
 
   std::unique_ptr<DisplayRefreshRatesChangedAtomReporter>
       refresh_rates_reporter_;
+  // TODO: Generalize this queue to cover more events.
+  ThreadedTaskQueue refresh_rates_reporter_queue_;
 
   bool hdcp_on_hotplug_enabled_{};
   bool needs_hotplug_replay_ = false;

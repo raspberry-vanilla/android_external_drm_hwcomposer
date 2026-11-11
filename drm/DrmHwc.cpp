@@ -43,6 +43,7 @@
 #include "hwc/HwcDisplayConfigs.h"
 #include "stats/DisplayRefreshRatesChangedAtomReporter.h"
 #include "stats/Stats.h"
+#include "utils/Threading.h"
 #include "utils/log.h"
 #include "utils/properties.h"
 
@@ -95,6 +96,7 @@ DrmHwc::DrmHwc()
     : resource_manager_(this),
       dump_stats_tracker_(this),
       refresh_rates_reporter_(DisplayRefreshRatesChangedAtomReporter::Create()),
+      refresh_rates_reporter_queue_(),
       hdcp_on_hotplug_enabled_(Properties::EnableHdcpOnHotplug()) {
 }
 
@@ -306,6 +308,10 @@ void DrmHwc::NotifyHdcpTermination(
   if (!display->StopHdcp()) {
     ALOGI("%s, StopHdcp() failed for display: %" PRIu64, __func__, handle);
   }
+}
+
+void DrmHwc::QueueLogRefreshRateChanges() {
+  refresh_rates_reporter_queue_.Add([this]() { LogRefreshRateChanges(); });
 }
 
 void DrmHwc::RequestHdcpNegotiation(DisplayHandle display_handle) {
