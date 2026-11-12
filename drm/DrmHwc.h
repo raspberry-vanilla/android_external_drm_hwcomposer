@@ -71,6 +71,10 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
       DisplayHandle display_handle,
       std::optional<enum HdcpContentType> current_hdcp_level) = 0;
 
+  virtual void PrepareExplicitHdcpStart(
+      [[maybe_unused]] DisplayHandle display_handle) {
+  }
+
   // StatsProvider:
   auto PullCompositionStats()
       -> std::map<CompositionAttributes, CompositionStats> override;
@@ -146,6 +150,19 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
       const std::vector<DesiredDisplayConfig> &desired_configs)
       EXCLUDES(displays_mutex_);
 
+  enum class StartHdcpResult {
+    kSuccess,
+    kDisplayNotFound,
+    kNotSupported,  // HwcDisplay::StartHdcp() returned false.
+  };
+
+  // Handles a client request to start HDCP on |display_handle|. For MST
+  // displays, also starts HDCP on the other connected displays that share the
+  // same physical port.
+  // Note: StartHdcp() locks GetMainLock() internally.
+  StartHdcpResult StartHdcp(DisplayHandle display_handle)
+      EXCLUDES(displays_mutex_);
+
   bool InitEarlyBootAnimation(HwcDisplay *display);
   void AbortEarlyBootAnimation();
   void StartEarlyBootAnimation() EXCLUDES(displays_mutex_);
@@ -172,6 +189,22 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
   }
 
   void LogRefreshRateChanges() EXCLUDES(displays_mutex_);
+
+  // Starts HDCP by default on a newly bound display if the hotplug policy
+  // allows it. Skips internal and MST displays.
+  void MaybeStartHdcpOnHotplug(HwcDisplay &display) const
+      REQUIRES(displays_mutex_);
+
+  // The private implementation of BindDisplay(), UnbindDisplay(), and
+  // ReplaceDisplay(). The caller must hold displays_mutex_ already.
+  bool BindDisplayLocked(const std::shared_ptr<DrmDisplayPipeline> &pipeline)
+      REQUIRES(displays_mutex_);
+  bool UnbindDisplayLocked(const std::shared_ptr<DrmDisplayPipeline> &pipeline)
+      REQUIRES(displays_mutex_);
+  bool ReplaceDisplayLocked(
+      const std::shared_ptr<DrmDisplayPipeline> &old_pipeline,
+      const std::shared_ptr<DrmDisplayPipeline> &new_pipeline)
+      REQUIRES(displays_mutex_);
 
   // An additional layer to isolate the critical region for invoking hotplug
   // event callbacks from the main mutex.
@@ -203,7 +236,6 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
   HotplugEventQueue hotplug_event_queue_;
   std::vector<DisplayHandle> displays_for_removal_list_;
 
-  void RequestHdcpNegotiation(DisplayHandle display_handle);
   bool IsHotplugHdcpDisplay(const HwcDisplay &display) const;
   void InvalidateMstHdcpType1CacheForPipeline(
       const DrmDisplayPipeline &pipeline) REQUIRES(displays_mutex_);

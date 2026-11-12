@@ -78,7 +78,7 @@ class DrmHwcThree : public ::android::drm_hwcomposer::DrmHwc {
   void NotifyHdcpErrorToClient(
       ::android::drm_hwcomposer::DisplayHandle display_handle);
   void PrepareExplicitHdcpStart(
-      ::android::drm_hwcomposer::DisplayHandle display_handle);
+      ::android::drm_hwcomposer::DisplayHandle display_handle) override;
 
   static auto GetHwc3Display(::android::drm_hwcomposer::HwcDisplay& display)
       -> std::shared_ptr<Hwc3Display>;

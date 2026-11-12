@@ -66,7 +66,6 @@
 #include "drm/DrmAtomicStateManager.h"
 #include "drm/DrmConnector.h"
 #include "drm/DrmDevice.h"
-#include "drm/DrmDisplayPipeline.h"
 #include "drm/DrmFbImporter.h"
 #include "hwc/HwcDisplay.h"
 #include "hwc/HwcDisplayConfigs.h"
@@ -83,6 +82,7 @@
 #include "utils/log.h"
 
 using ::android::drm_hwcomposer::DisplayHandle;
+using ::android::drm_hwcomposer::DrmHwc;
 using ::android::drm_hwcomposer::GrallocBufferCache;
 using ::android::drm_hwcomposer::HwcDisplay;
 using ::android::drm_hwcomposer::HwcDisplayConfig;
@@ -1165,66 +1165,16 @@ ndk::ScopedAStatus ComposerClient::startHdcpNegotiation(
   ALOGI("Requested to start HDCP for connected level : %d",
         static_cast<int>(levels.connectedLevel));
 
-  bool success = false;
-  {
-    std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
-    auto display_get_result = hwc_->GetMutableDisplay(display_handle);
-    if (!display_get_result) {
-      hwc_->NotifyHdcpErrorToClient(display_handle);
-      return ToBinderStatus(hwc3::Error::kBadDisplay);
-    }
+  const auto start_hdcp_result = hwc_->StartHdcp(display_handle);
 
-    hwc_->PrepareExplicitHdcpStart(display_handle);
-
-    auto& display = display_get_result->Get();
-    success = display.StartHdcp();
-    if (!success) {
-      hwc_->NotifyHdcpErrorToClient(display_handle);
-      return ToBinderStatus(hwc3::Error::kUnsupported);
-    }
-
-    /* Request to start HDCP on MST displays should be propagated to all other
-     * MST displays as well.
-     */
-    auto* connector = display.GetPipe().connector
-                          ? display.GetPipe().connector->Get()
-                          : nullptr;
-    if (connector != nullptr && connector->IsMst()) {
-      auto base_id = connector->GetPhysicalPortBaseId();
-      if (base_id.has_value()) {
-        for (const auto& handle : hwc_->GetDisplayHandles()) {
-          if (handle == display_handle) {
-            continue;
-          }
-          auto other_display_get_result = hwc_->GetMutableDisplay(handle);
-          if (!other_display_get_result) {
-            continue;
-          }
-
-          auto& other_display = other_display_get_result->Get();
-          auto* other_connector = other_display.GetPipe().connector
-                                      ? other_display.GetPipe().connector->Get()
-                                      : nullptr;
-          if (other_connector != nullptr && other_connector->IsConnected() &&
-              other_connector->IsMst()) {
-            auto other_base_id = other_connector->GetPhysicalPortBaseId();
-            if (other_base_id.has_value() && other_base_id == base_id) {
-              ALOGI("Propagating HDCP start to MST display with handle: %d",
-                    static_cast<int>(handle));
-              hwc_->PrepareExplicitHdcpStart(handle);
-              success &= other_display.StartHdcp();
-            }
-          }
-        }
-      }
-    }
+  if (start_hdcp_result == DrmHwc::StartHdcpResult::kDisplayNotFound) {
+    hwc_->NotifyHdcpErrorToClient(display_handle);
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
   }
-
-  if (!success) {
+  if (start_hdcp_result == DrmHwc::StartHdcpResult::kNotSupported) {
     hwc_->NotifyHdcpErrorToClient(display_handle);
     return ToBinderStatus(hwc3::Error::kUnsupported);
   }
-
   return ndk::ScopedAStatus::ok();
 }
 
