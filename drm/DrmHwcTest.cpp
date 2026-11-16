@@ -4252,6 +4252,161 @@ TEST_F(DrmHwcTest,
                            DrmHwc::DisplayStatus::kLinkTrainingFailed));
   DeInitResManForTest();
 }
+namespace {
+
+CommitStatusOr<std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>
+DriveAllowedAtomicCommits(
+    const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>& args) {
+  std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>> results;
+  results.reserve(args.size());
+  for (const auto& [manager, commit_args] : args) {
+    AtomicCommitArgs mutable_args = commit_args;
+    if (manager == nullptr) {
+      results.emplace_back(manager, AtomicCommitResult{});
+      continue;
+    }
+    auto req = manager->GetAtomicModeReqForArgs(mutable_args);
+    if (!mutable_args.HasInputs()) {
+      results.emplace_back(manager, AtomicCommitResult{});
+      continue;
+    }
+    if (!req) {
+      return CommitStatusOr<
+          std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+          CommitStatus::Failure(-EINVAL));
+    }
+    manager->WaitLastFrame();
+    results.emplace_back(manager,
+                         manager->FinishPendingRequest(mutable_args,
+                                                       std::move(req)));
+  }
+  return CommitStatusOr<
+      std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(results);
+}
+
+}  // namespace
+
+TEST_F(DrmHwcTest,
+       SetActiveConfigsBatchFailsWhenSecondExternalInitExhaustedAllModes) {
+  constexpr DisplayHandle kFirstExternal = 1;
+  constexpr DisplayHandle kSecondExternal = 2;
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
+  constexpr uint16_t kFhdWidth = 1920;
+  constexpr uint16_t kFhdHeight = 1080;
+  constexpr uint16_t k480Width = 854;
+  constexpr uint16_t k480Height = 480;
+  constexpr uint32_t kMaxMstWidthBudget = 4000;
+
+  auto primary_pipe = CreatePipeline(/*is_external=*/false);
+  auto ext_pipe_a = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kTestRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kTestRefresh60Hz, 0,
+                         "1080p60")},
+      /*is_external=*/true);
+  auto ext_pipe_b = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kTestRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kTestRefresh60Hz, 0, "1080p60"),
+       CreateFakeDrmMode(k480Width, k480Height, kTestRefresh60Hz, 0, "480p60")},
+      /*is_external=*/true);
+  ASSERT_NE(primary_pipe, nullptr);
+  ASSERT_NE(ext_pipe_a, nullptr);
+  ASSERT_NE(ext_pipe_b, nullptr);
+
+  ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
+  ASSERT_TRUE(hwc.BindDisplay(ext_pipe_a));
+  hwc.FinalizeDisplayBinding();
+
+  using WidthMap = std::map<AtomicStateManager*, uint32_t>;
+  auto active_ext_widths = std::make_shared<WidthMap>(WidthMap{
+      {ext_pipe_a->atomic_state_manager.get(), kUhdWidth},
+      {ext_pipe_b->atomic_state_manager.get(), 0},
+  });
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetExecuteCommitHook(
+      [active_ext_widths](
+          const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+              args) {
+        auto proposed_widths = *active_ext_widths;
+        for (const auto& [manager, commit_args] : args) {
+          if (proposed_widths.count(manager) == 0) {
+            continue;
+          }
+          if (commit_args.power_mode == HwcDisplay::PowerMode::kOff) {
+            proposed_widths[manager] = 0;
+          } else if (commit_args.display_mode.has_value()) {
+            proposed_widths[manager] = commit_args.display_mode->GetRawMode()
+                                           .hdisplay;
+          }
+        }
+        uint32_t total_width = 0;
+        for (const auto& [manager, width] : proposed_widths) {
+          (void)manager;
+          total_width += width;
+        }
+        if (total_width > kMaxMstWidthBudget) {
+          return CommitStatusOr<
+              std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+              CommitStatus::Failure(-ENOSPC));
+        }
+        auto result = DriveAllowedAtomicCommits(args);
+        if (result.IsSuccess()) {
+          *active_ext_widths = std::move(proposed_widths);
+        }
+        return result;
+      });
+
+  // Display B exhausts all modes with -ENOSPC in Init() while Display A holds
+  // 2160p60, leaving Display B registered with an inactive CRTC.
+  ASSERT_TRUE(hwc.BindDisplay(ext_pipe_b));
+  hwc.FinalizeDisplayBinding();
+  EXPECT_FALSE(ext_pipe_b->atomic_state_manager->IsActive());
+
+  ConfigId a_uhd_id = 0;
+  {
+    auto disp_a = hwc.GetConstDisplay(kFirstExternal);
+    ASSERT_TRUE(disp_a.has_value());
+    if (disp_a.has_value()) {
+      const auto* cfg_a = disp_a->Get().GetCurrentConfig();
+      ASSERT_NE(cfg_a, nullptr);
+      a_uhd_id = cfg_a->id;
+    }
+  }
+  std::optional<ConfigId> b_uhd_id;
+  {
+    auto disp_b = hwc.GetConstDisplay(kSecondExternal);
+    ASSERT_TRUE(disp_b.has_value());
+    if (disp_b.has_value()) {
+      const auto* cfg_b = disp_b->Get().GetCurrentConfig();
+      ASSERT_NE(cfg_b, nullptr);
+      EXPECT_EQ(cfg_b->mode.GetRawMode().hdisplay, k480Width);
+      EXPECT_EQ(cfg_b->mode.GetRawMode().vdisplay, k480Height);
+      for (const auto& cfg : disp_b->Get().GetDisplayConfigs()) {
+        if (cfg.mode.GetRawMode().hdisplay == kUhdWidth) {
+          b_uhd_id = cfg.id;
+          break;
+        }
+      }
+    }
+  }
+  ASSERT_TRUE(b_uhd_id.has_value());
+
+  sink->ClearHistory();
+  if (b_uhd_id.has_value()) {
+    EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kFirstExternal,
+                                     .config_id = a_uhd_id,
+                                     .seamless = false},
+                                    {.display_id = kSecondExternal,
+                                     .config_id = *b_uhd_id,
+                                     .seamless = false}}),
+              HwcDisplay::ConfigError::kConfigFailed);
+  }
+  ASSERT_FALSE(sink->GetCommitHistory().empty());
+  EXPECT_EQ(sink->GetCommitHistory().back().size(), 2U);
+  sink->SetExecuteCommitHook(nullptr);
+}
 
 TEST_F(DrmHwcTest, ConcurrentDumpStateAndStatsPullsWithDisplayMutations) {
   fake_device->GetFakeAtomicCommitSink()->SetDriveStateManager(true);

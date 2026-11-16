@@ -454,6 +454,7 @@ class HwcDisplay : public ICompositorDisplay {
 
   uint32_t GetCurrentVsyncPeriodNs() const;
   void ClearStagedModeConfig();
+  HwcDisplay::ConfigError FindBestFallbackMode(ConfigId failed_initial_id);
 
   bool CanReuseLayerForModeset(uint32_t width, uint32_t height) const;
   std::optional<LayerData> FindFullScreenDeviceLayerForModeset(
