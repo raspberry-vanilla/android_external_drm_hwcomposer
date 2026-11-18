@@ -592,8 +592,7 @@ void ExecuteSetDisplayBrightness(HwcDisplay& display,
 }
 
 void ExecuteSetDisplayClientTarget(HwcDisplay& display,
-                                   const ClientTarget& command,
-                                   CommandResultWriter& cmd_result_writer) {
+                                   const ClientTarget& command) {
   auto& client_layer = display.GetClientLayer();
   auto buffer_cache = GetBufferCache(display, client_layer);
 
@@ -629,10 +628,6 @@ void ExecuteSetDisplayClientTarget(HwcDisplay& display,
       .transfer_func = AidlToTransferFunc(command.dataspace),
   };
   client_layer.SetLayerProperties(properties);
-
-  cmd_result_writer.AddClientTarget(display.GetHandle(), command.dataspace,
-                                    ToPixelFormat(
-                                        display.GetClientTargetFormat()));
 }
 
 void ExecuteSetDisplayOutputBuffer(HwcDisplay& display, const Buffer& buffer,
@@ -793,8 +788,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
                                 cmd_result_writer);
   }
   if (command.clientTarget) {
-    ExecuteSetDisplayClientTarget(display, *command.clientTarget,
-                                  cmd_result_writer);
+    ExecuteSetDisplayClientTarget(display, *command.clientTarget);
   }
   if (command.virtualDisplayOutputBuffer) {
     ExecuteSetDisplayOutputBuffer(display, *command.virtualDisplayOutputBuffer,
@@ -855,6 +849,12 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
         }
       }
     }
+
+    // SurfaceFlinger applies the client target property right after validate
+    cmd_result_writer
+        .AddClientTarget(display_handle,
+                         ToClientTargetDataspace(display.GetColorMode()),
+                         ToPixelFormat(display.GetClientTargetFormat()));
 
     auto hwc3_display = DrmHwcThree::GetHwc3Display(display);
     hwc.ClearMustValidateDisplay(display_handle);
@@ -943,6 +943,27 @@ auto ToDataspace(::android::drm_hwcomposer::HwcColorspace colorspace)
   ALOGW("Unsupported colorspace: %d, using SRGB instead.",
         static_cast<int32_t>(colorspace));
   return common::Dataspace::SRGB;
+}
+
+// Same mapping as SurfaceFlinger's colorModeToDataspace(), so the requested
+// client target dataspace is the one SurfaceFlinger already uses for the
+// active color mode.
+auto ToClientTargetDataspace(::android::drm_hwcomposer::ColorMode color_mode)
+    -> common::Dataspace {
+  switch (color_mode) {
+    case ::android::drm_hwcomposer::ColorMode::kSrgb:
+      return common::Dataspace::SRGB;
+    case ::android::drm_hwcomposer::ColorMode::kDisplayP3:
+      return common::Dataspace::DISPLAY_P3;
+    case ::android::drm_hwcomposer::ColorMode::kDisplayBt2020:
+      return common::Dataspace::DISPLAY_BT2020;
+    case ::android::drm_hwcomposer::ColorMode::kBt2100Hlg:
+      return common::Dataspace::BT2020_HLG;
+    case ::android::drm_hwcomposer::ColorMode::kBt2100Pq:
+      return common::Dataspace::BT2020_PQ;
+    default:
+      return common::Dataspace::UNKNOWN;
+  }
 }
 
 auto ToAlphaInterpretation(::android::drm_hwcomposer::AlphaInterpretation alpha)
