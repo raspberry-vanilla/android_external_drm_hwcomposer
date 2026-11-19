@@ -525,8 +525,9 @@ void SdmCompositionPlanner::UpdateLayer(const HwcLayer* hwc_layer,
   UpdateCompositionType(sdm_layer_id, composition_type);
   UpdateLayerDataspace(sdm_layer_id, layer_data);
   UpdateLayerBrightness(sdm_layer_id, layer_data);
+  UpdateLayerSurfaceDamage(sdm_layer_id, layer_data);
 
-  // TODO: damage and visible region, and others.
+  // TODO: visible region, and others.
 }
 
 void SdmCompositionPlanner::UpdateLayerBuffer(SDMLayerId sdm_layer_id,
@@ -742,6 +743,25 @@ void SdmCompositionPlanner::UpdateLayerBrightness(SDMLayerId sdm_layer_id,
                                                        sdm_layer_id,
                                                        *layer_data.brightness);
   ALOGE_IF(display_error != sdm::kErrorNone, "SetLayerBrightness failed: %s",
+           ErrorToString(display_error).c_str());
+}
+
+void SdmCompositionPlanner::UpdateLayerSurfaceDamage(
+    SDMLayerId sdm_layer_id, const LayerData& layer_data) {
+  sdm::SDMRegion damage{};
+  damage.rects.reserve(layer_data.pi.damage.dmg_rects.size());
+  for (const auto& rect : layer_data.pi.damage.dmg_rects) {
+    damage.rects.push_back(sdm::SDMRect{
+        .left = rect.left,
+        .top = rect.top,
+        .right = rect.right,
+        .bottom = rect.bottom,
+    });
+  }
+  damage.num_rects = damage.rects.size();
+  auto display_error = layer_intf_->SetLayerSurfaceDamage(sdm_display_id_,
+                                                          sdm_layer_id, damage);
+  ALOGE_IF(display_error != sdm::kErrorNone, "SetLayerSurfaceDamage failed: %s",
            ErrorToString(display_error).c_str());
 }
 

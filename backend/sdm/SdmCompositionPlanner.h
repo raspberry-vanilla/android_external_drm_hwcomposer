@@ -76,6 +76,8 @@ class SdmCompositionPlanner : public CompositionPlanner {
                             const LayerData& layer_data);
   void UpdateLayerBrightness(SDMLayerId sdm_layer_id,
                              const LayerData& layer_data);
+  void UpdateLayerSurfaceDamage(SDMLayerId sdm_layer_id,
+                                const LayerData& layer_data);
 
   const HwcLayer* GetHwcLayer(SDMLayerId sdm_layer_id) const;
 

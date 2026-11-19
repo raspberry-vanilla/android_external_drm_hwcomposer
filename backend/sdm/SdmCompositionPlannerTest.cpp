@@ -57,8 +57,12 @@ namespace android::drm_hwcomposer {
 namespace {
 
 using ::testing::_;
+using ::testing::AllOf;
 using ::testing::DoAll;
+using ::testing::ElementsAreArray;
+using ::testing::Field;
 using ::testing::Invoke;
+using ::testing::Matcher;
 using ::testing::NiceMock;
 using ::testing::NotNull;
 using ::testing::Return;
@@ -66,6 +70,25 @@ using ::testing::ReturnRef;
 using ::testing::SaveArg;
 using ::testing::SetArgPointee;
 using ::vendor::qti::hardware::display::snapalloc::SnapHandle;
+
+Matcher<sdm::SDMRect> SdmRectEq(const IRect& expected) {
+  return AllOf(Field("left", &sdm::SDMRect::left, expected.left),
+               Field("top", &sdm::SDMRect::top, expected.top),
+               Field("right", &sdm::SDMRect::right, expected.right),
+               Field("bottom", &sdm::SDMRect::bottom, expected.bottom));
+}
+
+Matcher<sdm::SDMRegion> SdmRegionEq(const std::vector<IRect>& expected_rects) {
+  std::vector<Matcher<sdm::SDMRect>> rect_matchers;
+  rect_matchers.reserve(expected_rects.size());
+  for (const auto& rect : expected_rects) {
+    rect_matchers.push_back(SdmRectEq(rect));
+  }
+  return AllOf(Field("num_rects", &sdm::SDMRegion::num_rects,
+                     expected_rects.size()),
+               Field("rects", &sdm::SDMRegion::rects,
+                     ElementsAreArray(rect_matchers)));
+}
 
 constexpr uint64_t kTestSdmDisplayId = 52;
 constexpr int64_t kFirstSdmLayerId = 10;
@@ -120,6 +143,9 @@ class MockSdmLayerBuilderIntf : public sdm::SDMDisplayLayerBuilderIntf {
               (override));
   MOCK_METHOD(sdm::DisplayError, SetLayerZOrder,
               (uint64_t disp_id, int64_t layer_id, uint32_t z_order),
+              (override));
+  MOCK_METHOD(sdm::DisplayError, SetLayerSurfaceDamage,
+              (uint64_t disp_id, int64_t layer_id, sdm::SDMRegion damage),
               (override));
   MOCK_METHOD(sdm::DisplayError, SetLayerCompositionType,
               (uint64_t disp_id, int64_t layer_id, int32_t type), (override));
@@ -727,6 +753,55 @@ TEST_F(SdmCompositionPlannerTest,
 
   (void)planner->ValidateDisplay(&display);
   EXPECT_TRUE(writeback->IsBufferConsumed());
+}
+
+TEST_F(SdmCompositionPlannerTest,
+       UpdateLayerSurfaceDamageForwardsDamageRectsToSdm) {
+  constexpr IRect kDamageRect{0, 0, kTestLayerWidth, kTestLayerHeight};
+  HwcLayer layer(nullptr);
+  ON_CALL(display, GetOrderLayersByZPos())
+      .WillByDefault(Return(std::vector<const HwcLayer*>{&layer}));
+
+  HwcLayer::LayerProperties props{};
+  props.buffer = HwcLayer::Buffer{};
+  props.composition_type = CompositionType::kDevice;
+  props.damage = DamageInfo{
+      .dmg_rects = {kDamageRect},
+  };
+  layer.SetLayerProperties(props);
+
+  EXPECT_CALL(layer_intf,
+              SetLayerSurfaceDamage(kTestSdmDisplayId, kFirstSdmLayerId,
+                                    SdmRegionEq({kDamageRect})))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+  (void)planner->ValidateDisplay(&display);
+}
+
+TEST_F(SdmCompositionPlannerTest,
+       UpdateLayerSurfaceDamageForwardsMultipleDamageRectsToSdm) {
+  constexpr IRect kFirstDamageRect{10, 20, 300, 400};
+  constexpr IRect kSecondDamageRect{500, 600, 900, 1000};
+
+  HwcLayer layer(nullptr);
+  ON_CALL(display, GetOrderLayersByZPos())
+      .WillByDefault(Return(std::vector<const HwcLayer*>{&layer}));
+
+  HwcLayer::LayerProperties props{};
+  props.buffer = HwcLayer::Buffer{};
+  props.composition_type = CompositionType::kDevice;
+  props.damage = DamageInfo{
+      .dmg_rects = {kFirstDamageRect, kSecondDamageRect},
+  };
+  layer.SetLayerProperties(props);
+
+  EXPECT_CALL(
+      layer_intf,
+      SetLayerSurfaceDamage(kTestSdmDisplayId, kFirstSdmLayerId,
+                            SdmRegionEq({kFirstDamageRect, kSecondDamageRect})))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+  (void)planner->ValidateDisplay(&display);
 }
 
 }  // namespace

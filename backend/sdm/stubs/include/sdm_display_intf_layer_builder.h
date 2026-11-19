@@ -52,6 +52,8 @@ class SDMDisplayLayerBuilderIntf {
                                          SDMTransform transform) = 0;
   virtual DisplayError SetLayerZOrder(uint64_t disp_id, int64_t layer_id,
                                       uint32_t z_order) = 0;
+  virtual DisplayError SetLayerSurfaceDamage(uint64_t disp_id, int64_t layer_id,
+                                             SDMRegion damage) = 0;
   virtual DisplayError SetLayerCompositionType(uint64_t disp_id,
                                                int64_t layer_id,
                                                int32_t type) = 0;
