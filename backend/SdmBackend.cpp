@@ -27,7 +27,6 @@
 #include <vector>
 
 #include <cutils/native_handle.h>
-#include <system/graphics-base-v1.0.h>
 #include <xf86drmMode.h>
 
 #include <core/sdm_types.h>
@@ -47,11 +46,11 @@
 #include <hwc_socket_handler.h>
 
 #include "backend/Backend.h"
-#include "backend/BackendDisplayCapabilities.h"
 #include "backend/BackendManager.h"
 #include "backend/sdm/SdmAtomicStateManager.h"
 #include "backend/sdm/SdmCompositionPlanner.h"
 #include "backend/sdm/SdmDebugCallback.h"
+#include "backend/sdm/SdmDisplayCapabilities.h"
 #include "backend/sdm/SdmHotplugHandler.h"
 #include "backend/sdm/SdmToConnectorMapper.h"
 #include "backend/sdm/SnapAllocHandle.h"
@@ -59,7 +58,6 @@
 #include "bufferinfo/BufferInfo.h"
 #include "bufferinfo/BufferInfoMapperMetadata.h"
 #include "bufferinfo/GrallocBufferHandle.h"
-#include "compositor/DisplayInfo.h"
 #include "compositor/LayerToPlaneJoiningPlan.h"
 #include "drm/AtomicStateManager.h"
 #include "drm/CommitStatus.h"
@@ -146,177 +144,6 @@ class SnapAllocBufferInfoGetter : public BufferInfoMapperMetadata {
     return snap_handle;
   }
 };
-
-std::optional<BufferFormat> SdmFormatToBufferFormat(int32_t sdm_format) {
-  switch (sdm_format) {
-    case HAL_PIXEL_FORMAT_RGBA_8888:
-      return BufferFormat::kRgba8888;
-    case HAL_PIXEL_FORMAT_RGBX_8888:
-      return BufferFormat::kXrgb8888;
-    case HAL_PIXEL_FORMAT_RGB_888:
-      // SDM's ConcurrencyMgr::GetReadbackBufferAttributes hardcodes RGB_888,
-      // which SnapAlloc rejects for GPU_TEXTURE allocations used by HWC3
-      // readback clients (e.g., SurfaceFlinger and VTS). Advertise RGBA_8888
-      // instead, which SDM's CWB pipeline writes directly via GetSDMFormat.
-      return BufferFormat::kRgba8888;
-    case HAL_PIXEL_FORMAT_RGBA_FP16:
-      return BufferFormat::kRgbaFp16;
-    case HAL_PIXEL_FORMAT_RGBA_1010102:
-      return BufferFormat::kRgba1010102;
-    default:
-      ALOGW("Unsupported SDM format: 0x%x", sdm_format);
-      return std::nullopt;
-  }
-}
-
-std::optional<HwcColorspace> SdmDataspaceToHwcColorspace(int32_t dataspace) {
-  switch (dataspace & HAL_DATASPACE_STANDARD_MASK) {
-    case HAL_DATASPACE_STANDARD_BT601_625:
-    case HAL_DATASPACE_STANDARD_BT601_625_UNADJUSTED:
-    case HAL_DATASPACE_STANDARD_BT601_525:
-    case HAL_DATASPACE_STANDARD_BT601_525_UNADJUSTED:
-      return HwcColorspace::kBt601;
-    case HAL_DATASPACE_STANDARD_DCI_P3:
-      return HwcColorspace::kDciP3;
-    case HAL_DATASPACE_STANDARD_BT2020:
-    case HAL_DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
-      return HwcColorspace::kBt2020;
-    case HAL_DATASPACE_STANDARD_BT709:
-      return HwcColorspace::kBt709;
-    case HAL_DATASPACE_STANDARD_UNSPECIFIED:
-      return HwcColorspace::kDefault;
-    default:
-      ALOGW("Unsupported SDM dataspace: 0x%x", dataspace);
-      return std::nullopt;
-  }
-}
-
-class SdmDisplayCapabilities : public BackendDisplayCapabilities {
- public:
-  SdmDisplayCapabilities(uint64_t sdm_display_id,
-                         const SdmAtomicStateManager* state_manager,
-                         sdm::SDMDisplayCapsIntf* caps_intf,
-                         sdm::SDMDisplaySettingsIntf* settings_intf)
-      : state_manager_(state_manager),
-        caps_intf_(caps_intf),
-        settings_intf_(settings_intf),
-        sdm_display_id_(sdm_display_id) {
-  }
-
-  std::optional<bool> GetWritebackSupportOverride() const override {
-    return GetWritebackAttributes().has_value();
-  }
-
-  std::optional<WritebackAttributes> GetWritebackAttributes() const override {
-    if (settings_intf_ == nullptr) {
-      return std::nullopt;
-    }
-    int32_t format = 0;
-    int32_t dataspace = 0;
-    auto error = settings_intf_->GetReadbackBufferAttributes(sdm_display_id_,
-                                                             &format,
-                                                             &dataspace);
-    if (error != sdm::kErrorNone) {
-      if (error == sdm::kErrorNotSupported) {
-        ALOGV("GetReadbackBufferAttributes not supported for display %" PRIu64,
-              sdm_display_id_);
-      } else {
-        ALOGE("GetReadbackBufferAttributes failed for display %" PRIu64 ": %s",
-              sdm_display_id_, ErrorToString(error).c_str());
-      }
-      return std::nullopt;
-    }
-    auto buffer_format = SdmFormatToBufferFormat(format);
-    auto colorspace = SdmDataspaceToHwcColorspace(dataspace);
-    if (!buffer_format.has_value() || !colorspace.has_value()) {
-      ALOGE("Unsupported writeback attributes for display %" PRIu64
-            ": format=0x%x, dataspace=0x%x",
-            sdm_display_id_, format, dataspace);
-      return std::nullopt;
-    }
-    return WritebackAttributes{
-        .format = *buffer_format,
-        .colorspace = *colorspace,
-    };
-  }
-
-  std::optional<bool> GetHardwareColorTransformOverride() const override {
-    sdm::DisplayClass display_class{};
-    auto error = caps_intf_->GetDisplayConnectionType(sdm_display_id_,
-                                                      &display_class);
-    if (error != sdm::kErrorNone) {
-      ALOGE("GetDisplayConnectionType failed for display %" PRIu64 ": %s",
-            sdm_display_id_, ErrorToString(error).c_str());
-      return std::nullopt;
-    }
-    return display_class == sdm::DISPLAY_CLASS_BUILTIN;
-  }
-
-  std::optional<std::vector<ColorMode>> GetColorModeOverrides() const override {
-    return state_manager_->GetColorModes();
-  }
-
-  std::vector<DrmMode> FilterModes(
-      const std::vector<DrmMode>& modes) const override {
-    return state_manager_->FilterModes(modes);
-  }
-
-  std::optional<std::vector<ui::Hdr>> GetHdrTypesOverride() const override;
-
- private:
-  const SdmAtomicStateManager* state_manager_;
-  sdm::SDMDisplayCapsIntf* caps_intf_;
-  sdm::SDMDisplaySettingsIntf* settings_intf_;
-  uint64_t sdm_display_id_;
-};
-
-std::optional<std::vector<ui::Hdr>>
-SdmDisplayCapabilities::GetHdrTypesOverride() const {
-  uint32_t count = 0;
-  float max_lum = 0;
-  float max_avg_lum = 0;
-  float min_lum = 0;
-
-  auto error = caps_intf_->GetHdrCapabilities(sdm_display_id_, &count, nullptr,
-                                              &max_lum, &max_avg_lum, &min_lum);
-  if (error != sdm::kErrorNone) {
-    ALOGE("GetHdrCapabilities failed for display %" PRIu64 ": %s",
-          sdm_display_id_, ErrorToString(error).c_str());
-    return std::nullopt;
-  }
-
-  std::vector<ui::Hdr> types;
-  if (count > 0) {
-    std::vector<int32_t> sdm_types(count);
-    error = caps_intf_->GetHdrCapabilities(sdm_display_id_, &count,
-                                           sdm_types.data(), &max_lum,
-                                           &max_avg_lum, &min_lum);
-    if (error != sdm::kErrorNone) {
-      ALOGE("GetHdrCapabilities failed for display %" PRIu64 ": %s",
-            sdm_display_id_, ErrorToString(error).c_str());
-      return std::nullopt;
-    }
-    types.resize(count);
-    for (uint32_t i = 0; i < count; ++i) {
-      types[i] = static_cast<ui::Hdr>(sdm_types[i]);
-    }
-  }
-
-  std::string types_str;
-  for (auto t : types) {
-    if (!types_str.empty()) {
-      types_str += ", ";
-    }
-    types_str += std::to_string(static_cast<int>(t));
-  }
-
-  ALOGI("SDM HDR Capabilities for display %" PRIu64
-        ": max_lum=%f, max_avg_lum=%f, min_lum=%f, count=%u, types=[%s]",
-        sdm_display_id_, max_lum, max_avg_lum, min_lum, count,
-        types_str.c_str());
-
-  return types;
-}
 
 // TODO: These need to be plumbed back to drm_hwcomposer, or intentionally left
 // unimplemented.

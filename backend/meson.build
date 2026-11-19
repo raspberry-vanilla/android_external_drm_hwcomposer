@@ -9,6 +9,7 @@ src_common += files(
     'sdm/SdmAtomicStateManager.cpp',
     'sdm/SdmCompositionPlanner.cpp',
     'sdm/SdmDebugCallback.cpp',
+    'sdm/SdmDisplayCapabilities.cpp',
     'sdm/SdmHotplugHandler.cpp',
     'sdm/SdmToConnectorMapper.cpp',
     'sdm/SnapAllocHandle.cpp',
