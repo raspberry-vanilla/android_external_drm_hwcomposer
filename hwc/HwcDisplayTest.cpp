@@ -528,8 +528,7 @@ struct HwcDisplayTest : public ::testing::Test {
     std::vector<uint8_t> pixels(static_cast<size_t>(hdr.width) * hdr.height *
                                     kBytesPerPixel,
                                 kTestPixelByte);
-    ASSERT_EQ(write(fd, &hdr, sizeof(hdr)),
-              static_cast<ssize_t>(sizeof(hdr)));
+    ASSERT_EQ(write(fd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
     ASSERT_EQ(write(fd, pixels.data(), pixels.size()),
               static_cast<ssize_t>(pixels.size()));
   }
@@ -5779,6 +5778,121 @@ TEST_F(HwcDisplayTest, StartHdcpOnMstReprobesType1SupportAcrossRestarts) {
   EXPECT_EQ(display.GetHdcpController()->GetPendingContentType(),
             HdcpContentType::kType1);
   sink->SetTestCommitHook(nullptr);
+}
+
+class FakeDisplayDecorationCapabilities : public BackendDisplayCapabilities {
+ public:
+  std::optional<DisplayDecorationSupport> GetDisplayDecorationSupport()
+      const override {
+    return DisplayDecorationSupport{
+        .format = BufferFormat::kR8,
+        .alpha_interpretation = AlphaInterpretation::kCoverage,
+    };
+  }
+};
+
+class DisplayDecorationPreservingPlanner : public CompositionPlanner {
+ public:
+  ValidationResult ValidateDisplay(const ICompositorDisplay* display) override {
+    CompositionTypeMap types;
+    for (const auto* layer : display->GetOrderLayersByZPos()) {
+      types[layer] = layer->GetSfType();
+    }
+    return ValidationResult{
+        .composition =
+            ValidatedComposition{
+                .composition_types = types,
+                .composition_plan = std::make_shared<LayerToPlaneJoiningPlan>(),
+            },
+        .short_circuited = false,
+    };
+  }
+};
+
+TEST_F(HwcDisplayTest, DisplayDecorationNotSupportedWhenHeadless) {
+  HwcDisplay headless_display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  EXPECT_FALSE(headless_display.GetDisplayDecorationSupport().has_value());
+}
+
+TEST_F(HwcDisplayTest, DisplayDecorationNotSupportedOnVirtualDisplay) {
+  HwcDisplay virtual_display(kPrimaryDisplay + 1, /*is_virtual=*/true, &hwc);
+  EXPECT_FALSE(virtual_display.GetDisplayDecorationSupport().has_value());
+}
+
+TEST_F(HwcDisplayTest,
+       DisplayDecorationNotSupportedWithoutBackendCapabilities) {
+  auto default_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(default_pipeline, nullptr);
+  HwcDisplay default_display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(default_display.SetPipeline(default_pipeline));
+  EXPECT_FALSE(default_display.GetDisplayDecorationSupport().has_value());
+}
+
+TEST_F(HwcDisplayTest, DisplayDecorationNotSupportedOnExternalDisplay) {
+  auto external_decor_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(external_decor_pipeline, nullptr);
+  external_decor_pipeline
+      ->capabilities = std::make_unique<FakeDisplayDecorationCapabilities>();
+  HwcDisplay external_display(kPrimaryDisplay + 2, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(external_display.SetPipeline(external_decor_pipeline));
+  EXPECT_FALSE(external_display.GetDisplayDecorationSupport().has_value());
+}
+
+TEST_F(HwcDisplayTest, DisplayDecorationCapabilitiesAndLayerComposition) {
+  auto decor_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(decor_pipeline, nullptr);
+  decor_pipeline
+      ->capabilities = std::make_unique<FakeDisplayDecorationCapabilities>();
+  decor_pipeline
+      ->planner = std::make_unique<DisplayDecorationPreservingPlanner>();
+
+  HwcDisplay decor_display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(decor_display.SetPipeline(decor_pipeline));
+  const auto decor_support = decor_display.GetDisplayDecorationSupport();
+  if (!decor_support.has_value()) {
+    ADD_FAILURE() << "Expected display decoration support from backend";
+    return;
+  }
+  EXPECT_EQ(decor_support->format, BufferFormat::kR8);
+  EXPECT_EQ(decor_support->alpha_interpretation,
+            AlphaInterpretation::kCoverage);
+
+  constexpr ILayerId kBaseLayerId = 1;
+  constexpr ILayerId kDecorLayerId = 2;
+  ASSERT_TRUE(decor_display.CreateLayer(kBaseLayerId));
+  ASSERT_TRUE(decor_display.CreateLayer(kDecorLayerId));
+
+  auto base_props = CreateFullScreenFhdLayerProperties(
+      std::make_shared<FakeFbIdHandle>(kTestFbId));
+  base_props.z_order = 0;
+  decor_display.get_layer(kBaseLayerId)->SetLayerProperties(base_props);
+
+  auto decor_props = CreateFullScreenFhdLayerProperties(
+      std::make_shared<FakeFbIdHandle>(kTestFbId + 1));
+  decor_props.composition_type = CompositionType::kDisplayDecoration;
+  decor_props.z_order = 1;
+  decor_display.get_layer(kDecorLayerId)->SetLayerProperties(decor_props);
+
+  const auto validate_res = decor_display.ValidateStagedComposition();
+  EXPECT_TRUE(validate_res.changed_layers.empty());
+  EXPECT_EQ(decor_display.get_layer(kDecorLayerId)->GetValidatedType(),
+            CompositionType::kDisplayDecoration);
+  decor_display.AcceptValidatedComposition();
+
+  SharedFd present_fence;
+  std::vector<HwcDisplay::ReleaseFence> release_fences;
+  EXPECT_TRUE(decor_display.PresentStagedComposition(std::nullopt,
+                                                     present_fence,
+                                                     release_fences));
 }
 
 }  // namespace android::drm_hwcomposer

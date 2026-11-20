@@ -298,6 +298,9 @@ class HwcDisplay : public ICompositorDisplay {
   bool SetWritebackBuffer(const WritebackBuffer &buffer);
   SharedFd TakeWritebackBufferFence();
 
+  auto GetDisplayDecorationSupport() const
+      -> std::optional<DisplayDecorationSupport>;
+
   HwcLayer *get_layer(ILayerId layer) {
     auto it = layers_.find(layer);
     if (it == layers_.end())

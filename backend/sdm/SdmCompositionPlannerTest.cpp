@@ -99,6 +99,7 @@ constexpr int32_t kTestLayerWidth = 1920;
 constexpr int32_t kTestLayerHeight = 1080;
 constexpr int32_t kSdmCompositionClient = 1;
 constexpr int32_t kSdmCompositionDevice = 2;
+constexpr int32_t kSdmCompositionDisplayDecoration = 6;
 constexpr float kSolidRed = 0.5F;
 constexpr float kSolidGreen = 0.25F;
 constexpr float kSolidBlue = 0.75F;
@@ -219,6 +220,8 @@ class MockSdmSettingsIntf : public sdm::SDMDisplaySettingsIntf {
   MOCK_METHOD(sdm::DisplayError, SetReadbackBuffer,
               (uint64_t, void*, const std::shared_ptr<sdm::Fence>&),
               (override));
+  MOCK_METHOD(sdm::DisplayError, getDisplayDecorationSupport,
+              (sdm::Display, uint32_t*, uint32_t*), (override));
 };
 
 struct SdmCompositionPlannerTest : public ::testing::Test {
@@ -756,6 +759,112 @@ TEST_F(SdmCompositionPlannerTest,
 }
 
 TEST_F(SdmCompositionPlannerTest,
+       ValidateDisplayDecorationLayerForwardsTypeToSdm) {
+  const IRect full_frame{0, 0, kTestLayerWidth, kTestLayerHeight};
+  HwcLayer decor_layer = CompositorTestUtils::
+      CreateLayer(&display, full_frame, 1, CompositionType::kDisplayDecoration);
+  std::vector<const HwcLayer*> layers = {&decor_layer};
+  ON_CALL(display, GetOrderLayersByZPos()).WillByDefault(Return(layers));
+
+  EXPECT_CALL(layer_intf,
+              SetLayerCompositionType(kTestSdmDisplayId, kFirstSdmLayerId,
+                                      kSdmCompositionDisplayDecoration))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+
+  auto result = planner->ValidateDisplay(&display);
+  ASSERT_EQ(result.composition.composition_types.size(), 1U);
+  EXPECT_EQ(result.composition.composition_types[&decor_layer],
+            CompositionType::kDisplayDecoration);
+}
+
+TEST_F(SdmCompositionPlannerTest, DisplayDecorationSkipsUnchangedBuffer) {
+  SnapHandle snap_handle{};
+  auto alloc_handle = SnapAllocHandle::Create(
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+      reinterpret_cast<buffer_handle_t>(&snap_handle));
+
+  HwcLayer decor_layer(nullptr);
+  ON_CALL(display, GetOrderLayersByZPos())
+      .WillByDefault(Return(std::vector<const HwcLayer*>{&decor_layer}));
+
+  HwcLayer::LayerProperties props{};
+  props.buffer = HwcLayer::Buffer{
+      .bi =
+          BufferInfo{
+              .width = kTestLayerWidth,
+              .height = kTestLayerHeight,
+              .format = DRM_FORMAT_R8,
+              .fds_shared = alloc_handle,
+          },
+      .fb = nullptr,
+      .fence = nullptr,
+  };
+  props.composition_type = CompositionType::kDisplayDecoration;
+  decor_layer.SetLayerProperties(props);
+
+  EXPECT_CALL(layer_intf, SetLayerBuffer(kTestSdmDisplayId, kFirstSdmLayerId,
+                                         &snap_handle, _))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+  (void)planner->ValidateDisplay(&display);
+
+  // Unchanged buffer on subsequent frames must not re-call SetLayerBuffer for
+  // kDisplayDecoration.
+  EXPECT_CALL(layer_intf, SetLayerBuffer(_, _, _, _)).Times(0);
+  (void)planner->ValidateDisplay(&display);
+}
+
+TEST_F(SdmCompositionPlannerTest, DisplayDecorationUpdatesOnBufferChange) {
+  SnapHandle first_snap_handle{};
+  SnapHandle second_snap_handle{};
+  auto first_alloc_handle = SnapAllocHandle::Create(
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+      reinterpret_cast<buffer_handle_t>(&first_snap_handle));
+  auto second_alloc_handle = SnapAllocHandle::Create(
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+      reinterpret_cast<buffer_handle_t>(&second_snap_handle));
+
+  HwcLayer decor_layer(nullptr);
+  ON_CALL(display, GetOrderLayersByZPos())
+      .WillByDefault(Return(std::vector<const HwcLayer*>{&decor_layer}));
+
+  HwcLayer::Buffer staged_buf{
+      .bi =
+          BufferInfo{
+              .width = kTestLayerWidth,
+              .height = kTestLayerHeight,
+              .format = DRM_FORMAT_R8,
+              .fds_shared = first_alloc_handle,
+          },
+      .fb = nullptr,
+      .fence = nullptr,
+  };
+
+  HwcLayer::LayerProperties props{};
+  props.buffer = staged_buf;
+  props.composition_type = CompositionType::kDisplayDecoration;
+  decor_layer.SetLayerProperties(props);
+
+  EXPECT_CALL(layer_intf, SetLayerBuffer(kTestSdmDisplayId, kFirstSdmLayerId,
+                                         &first_snap_handle, _))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+  (void)planner->ValidateDisplay(&display);
+
+  staged_buf.bi.fds_shared = second_alloc_handle;
+  HwcLayer::LayerProperties buffer_update_props{};
+  buffer_update_props.buffer = staged_buf;
+  decor_layer.SetLayerProperties(buffer_update_props);
+
+  EXPECT_CALL(layer_intf, SetLayerBuffer(kTestSdmDisplayId, kFirstSdmLayerId,
+                                         &second_snap_handle, _))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+  (void)planner->ValidateDisplay(&display);
+}
+
+TEST_F(SdmCompositionPlannerTest,
        UpdateLayerSurfaceDamageForwardsDamageRectsToSdm) {
   constexpr IRect kDamageRect{0, 0, kTestLayerWidth, kTestLayerHeight};
   HwcLayer layer(nullptr);
@@ -795,10 +904,10 @@ TEST_F(SdmCompositionPlannerTest,
   };
   layer.SetLayerProperties(props);
 
-  EXPECT_CALL(
-      layer_intf,
-      SetLayerSurfaceDamage(kTestSdmDisplayId, kFirstSdmLayerId,
-                            SdmRegionEq({kFirstDamageRect, kSecondDamageRect})))
+  EXPECT_CALL(layer_intf,
+              SetLayerSurfaceDamage(kTestSdmDisplayId, kFirstSdmLayerId,
+                                    SdmRegionEq(
+                                        {kFirstDamageRect, kSecondDamageRect})))
       .Times(1)
       .WillOnce(Return(sdm::kErrorNone));
   (void)planner->ValidateDisplay(&display);

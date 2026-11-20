@@ -19,6 +19,7 @@
 #include <aidl/android/hardware/graphics/composer3/DisplayCommand.h>
 #include <cutils/native_handle.h>
 
+#include <cstdint>
 #include <memory>
 
 #include "bufferinfo/BufferInfo.h"
@@ -34,6 +35,7 @@ class HwcLayer;
 }  // namespace android::drm_hwcomposer
 
 namespace aidl::android::hardware::graphics::common {
+enum class AlphaInterpretation : int32_t;
 enum class Dataspace;
 enum class PixelFormat;
 }  // namespace aidl::android::hardware::graphics::common
@@ -55,6 +57,9 @@ auto ToPixelFormat(::android::drm_hwcomposer::BufferFormat format)
 
 auto ToDataspace(::android::drm_hwcomposer::HwcColorspace colorspace)
     -> common::Dataspace;
+
+auto ToAlphaInterpretation(::android::drm_hwcomposer::AlphaInterpretation alpha)
+    -> common::AlphaInterpretation;
 
 auto ImportFb(const ::android::drm_hwcomposer::HwcDisplay* display,
               ::android::drm_hwcomposer::BufferInfo& bi)

@@ -172,6 +172,9 @@ class MockSdmSettingsIntf : public sdm::SDMDisplaySettingsIntf {
               (uint64_t disp_id, void* buffer,
                const std::shared_ptr<sdm::Fence>& acquire_fence),
               (override));
+  MOCK_METHOD(sdm::DisplayError, getDisplayDecorationSupport,
+              (sdm::Display display, uint32_t* format, uint32_t* alpha),
+              (override));
 };
 
 DrmMode MakeTestDrmMode(uint16_t width, uint16_t height, uint32_t vrefresh_hz) {

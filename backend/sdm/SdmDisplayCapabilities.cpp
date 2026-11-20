@@ -86,6 +86,37 @@ std::optional<HwcColorspace> SdmDataspaceToHwcColorspace(int32_t dataspace) {
   }
 }
 
+std::optional<BufferFormat> SdmPixelFormatToBufferFormat(uint32_t sdm_format) {
+  switch (sdm_format) {
+    case sdm::SDMPixelFormat::PIXEL_FORMAT_R_8:
+      return BufferFormat::kR8;
+    case sdm::SDMPixelFormat::PIXEL_FORMAT_RGBA_8888:
+      return BufferFormat::kRgba8888;
+    case sdm::SDMPixelFormat::PIXEL_FORMAT_RGBX_8888:
+      return BufferFormat::kXrgb8888;
+    case sdm::SDMPixelFormat::PIXEL_FORMAT_RGBA_FP16:
+      return BufferFormat::kRgbaFp16;
+    case sdm::SDMPixelFormat::PIXEL_FORMAT_RGBA_1010102:
+      return BufferFormat::kRgba1010102;
+    default:
+      ALOGW("Unsupported SDM pixel format: 0x%x", sdm_format);
+      return std::nullopt;
+  }
+}
+
+std::optional<AlphaInterpretation> SdmAlphaToAlphaInterpretation(
+    uint32_t sdm_alpha) {
+  switch (sdm_alpha) {
+    case sdm::SDMAlphaInterpretation::COVERAGE:
+      return AlphaInterpretation::kCoverage;
+    case sdm::SDMAlphaInterpretation::MASK:
+      return AlphaInterpretation::kMask;
+    default:
+      ALOGW("Unsupported SDM alpha interpretation: %u", sdm_alpha);
+      return std::nullopt;
+  }
+}
+
 }  // namespace
 
 SdmDisplayCapabilities::SdmDisplayCapabilities(
@@ -95,7 +126,8 @@ SdmDisplayCapabilities::SdmDisplayCapabilities(
     : state_manager_(state_manager),
       caps_intf_(caps_intf),
       settings_intf_(settings_intf),
-      sdm_display_id_(sdm_display_id) {
+      sdm_display_id_(sdm_display_id),
+      display_decoration_support_(QueryDisplayDecorationSupport()) {
 }
 
 std::optional<bool> SdmDisplayCapabilities::GetWritebackSupportOverride()
@@ -134,6 +166,54 @@ SdmDisplayCapabilities::GetWritebackAttributes() const {
       .format = *buffer_format,
       .colorspace = *colorspace,
   };
+}
+
+std::optional<DisplayDecorationSupport>
+SdmDisplayCapabilities::QueryDisplayDecorationSupport() const {
+  sdm::DisplayClass display_class{};
+  auto error = caps_intf_->GetDisplayConnectionType(sdm_display_id_,
+                                                    &display_class);
+  if (error != sdm::kErrorNone) {
+    ALOGE("GetDisplayConnectionType failed for display %" PRIu64 ": %s",
+          sdm_display_id_, ErrorToString(error).c_str());
+    return std::nullopt;
+  }
+  // Display decorations (hardware rounded corners and cutouts) describe the
+  // physical shape of the built-in panel and must never be advertised on
+  // pluggable/external or virtual displays.
+  if (display_class != sdm::DISPLAY_CLASS_BUILTIN) {
+    return std::nullopt;
+  }
+  uint32_t format = 0;
+  uint32_t alpha = 0;
+  error = settings_intf_->getDisplayDecorationSupport(sdm_display_id_, &format,
+                                                      &alpha);
+  if (error != sdm::kErrorNone) {
+    ALOGV_IF(error == sdm::kErrorNotSupported,
+             "getDisplayDecorationSupport not supported for display %" PRIu64,
+             sdm_display_id_);
+    ALOGE_IF(error != sdm::kErrorNotSupported,
+             "getDisplayDecorationSupport failed for display %" PRIu64 ": %s",
+             sdm_display_id_, ErrorToString(error).c_str());
+    return std::nullopt;
+  }
+  auto buffer_format = SdmPixelFormatToBufferFormat(format);
+  auto alpha_interp = SdmAlphaToAlphaInterpretation(alpha);
+  if (!buffer_format.has_value() || !alpha_interp.has_value()) {
+    ALOGE("Unsupported display decoration support for display %" PRIu64
+          ": format=0x%x, alpha=%u",
+          sdm_display_id_, format, alpha);
+    return std::nullopt;
+  }
+  return DisplayDecorationSupport{
+      .format = *buffer_format,
+      .alpha_interpretation = *alpha_interp,
+  };
+}
+
+std::optional<DisplayDecorationSupport>
+SdmDisplayCapabilities::GetDisplayDecorationSupport() const {
+  return display_decoration_support_;
 }
 
 std::optional<bool> SdmDisplayCapabilities::GetHardwareColorTransformOverride()

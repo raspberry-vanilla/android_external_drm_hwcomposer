@@ -339,6 +339,7 @@ cc_test_host {
         "backend/sdm/SdmCompositionPlanner.cpp",
         "backend/sdm/SdmCompositionPlannerTest.cpp",
         "backend/sdm/SdmDisplayCapabilities.cpp",
+        "backend/sdm/SdmDisplayCapabilitiesTest.cpp",
         "backend/sdm/SdmHotplugHandler.cpp",
         "backend/sdm/SdmHotplugHandlerTest.cpp",
         "backend/sdm/SdmToConnectorMapper.cpp",

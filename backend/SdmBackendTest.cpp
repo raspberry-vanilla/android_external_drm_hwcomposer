@@ -200,6 +200,8 @@ std::optional<android::PixelFormat> BufferFormatToHalPixelFormat(
       return android::PIXEL_FORMAT_RGBA_FP16;
     case BufferFormat::kRgba1010102:
       return android::PIXEL_FORMAT_RGBA_1010102;
+    case BufferFormat::kR8:
+      return android::PIXEL_FORMAT_R_8;
     case BufferFormat::kUndefined:
       return std::nullopt;
   }
@@ -212,6 +214,8 @@ uint32_t BytesPerPixelForFormat(BufferFormat format) {
     case BufferFormat::kXrgb8888:
     case BufferFormat::kRgba1010102:
       return kRgbaBytesPerPixel;
+    case BufferFormat::kR8:
+      return 1;
     case BufferFormat::kRgbaFp16:
     case BufferFormat::kUndefined:
       return 0;
@@ -439,6 +443,57 @@ struct SdmBackendTest : public ::testing::Test {
     return true;
   }
 
+  // Fills an R_8 decoration mask buffer with rounded-corner cutouts in all four
+  // corners according to the display's advertised AlphaInterpretation.
+  static bool FillR8CornerMaskBuffer(const AllocatedBuffer& buf, uint32_t width,
+                                     uint32_t height,
+                                     AlphaInterpretation alpha_interp) {
+    constexpr uint32_t kCornerSize = 32;
+    auto& mapper = android::GraphicBufferMapper::get();
+    ScopedMappedBuffer mapped;
+    if (mapper.importBufferNoValidate(buf.raw_handle, &mapped.handle) !=
+        android::NO_ERROR) {
+      return false;
+    }
+
+    uint32_t stride_bytes = buf.stride;
+    std::vector<android::ui::PlaneLayout> layouts;
+    if (mapper.getPlaneLayouts(mapped.handle, &layouts) == android::NO_ERROR &&
+        !layouts.empty() && layouts[0].strideInBytes > 0) {
+      stride_bytes = static_cast<uint32_t>(layouts[0].strideInBytes);
+    }
+
+    void* vaddr = nullptr;
+    const android::Rect bounds(static_cast<int32_t>(width),
+                               static_cast<int32_t>(height));
+    if (mapper.lock(mapped.handle, GRALLOC_USAGE_SW_WRITE_OFTEN, bounds,
+                    &vaddr) != android::NO_ERROR ||
+        vaddr == nullptr) {
+      return false;
+    }
+
+    const bool is_coverage = alpha_interp == AlphaInterpretation::kCoverage;
+    const uint8_t corner_val = is_coverage ? 0U : kMaxColorChannel;
+    const uint8_t interior_val = is_coverage ? kMaxColorChannel : 0U;
+    std::vector<uint8_t> staging(static_cast<size_t>(height) * stride_bytes,
+                                 interior_val);
+    for (uint32_t y = 0; y < height; ++y) {
+      const bool in_y = (y < kCornerSize) || (y >= height - kCornerSize);
+      if (!in_y) {
+        continue;
+      }
+      for (uint32_t x = 0; x < width; ++x) {
+        const bool in_x = (x < kCornerSize) || (x >= width - kCornerSize);
+        if (in_x) {
+          staging[(static_cast<size_t>(y) * stride_bytes) + x] = corner_val;
+        }
+      }
+    }
+    std::memcpy(vaddr, staging.data(), staging.size());
+    mapper.unlock(mapped.handle);
+    return true;
+  }
+
   // Imports a writeback buffer and stages it on the primary display for
   // one-shot writeback.
   bool StageWritebackBuffer(const AllocatedBuffer& writeback_buf) const {
@@ -599,6 +654,50 @@ struct SdmBackendTest : public ::testing::Test {
     props.transfer_func = TransferFunction::kSrgb;
     client_layer.SetLayerProperties(props);
     return true;
+  }
+
+  // Presents frames on `primary_display` until `ValidateStagedComposition()`
+  // produces no composition-type fallback changes (or `max_frames` is reached),
+  // returning true once a steady-state frame has been validated and presented.
+  //
+  // On frames after the first, each layer's initial requested `CompositionType`
+  // is re-applied (since `AcceptValidatedComposition()` overwrites `sf_type_`
+  // on fallback frames) along with an empty `{0, 0, 0, 0}` surface damage rect
+  // so SDM recognizes static buffers as non-updating.
+  bool PresentUntilSteadyState(int max_frames) const {
+    std::vector<std::pair<ILayerId, CompositionType>> requested_types;
+    for (auto& [id, layer] : primary_display->layers()) {
+      requested_types.emplace_back(id, layer.GetSfType());
+    }
+
+    for (int frame = 0; frame < max_frames; ++frame) {
+      if (frame > 0) {
+        for (const auto& [id, requested_type] : requested_types) {
+          HwcLayer::LayerProperties steady_props;
+          steady_props.composition_type = requested_type;
+          steady_props.damage = DamageInfo{.dmg_rects = {IRect{0, 0, 0, 0}}};
+          primary_display->get_layer(id)->SetLayerProperties(steady_props);
+        }
+      }
+
+      const auto validate_result = primary_display->ValidateStagedComposition();
+      const bool reached_steady_state = validate_result.changed_layers.empty();
+
+      primary_display->AcceptValidatedComposition();
+      SharedFd present_fence;
+      std::vector<HwcDisplay::ReleaseFence> release_fences;
+      if (!primary_display->PresentStagedComposition(std::nullopt,
+                                                     present_fence,
+                                                     release_fences)) {
+        return false;
+      }
+      (void)WaitForFence(present_fence);
+
+      if (reached_steady_state) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
@@ -1130,6 +1229,107 @@ TEST_F(SdmBackendTest, WritebackCapturesPresentedFrame) {
                                                   display_height /
                                                       kHalfDivisor),
                 kSolidGreen);
+}
+
+// Verifies that SdmBackend advertises display decoration capabilities on the
+// internal primary display and that an R_8 DISPLAY_DECORATION layer settles and
+// validates as CompositionType::kDisplayDecoration alongside a
+// device-composited base layer.
+TEST_F(SdmBackendTest, DisplayDecorationCapabilityAndLayerPresentation) {
+  constexpr int kMaxRcMaskReadyFrames = 10;
+
+  std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+
+  ASSERT_EQ(primary_display->GetDisplayType(),
+            HwcDisplay::DisplayType::kInternal);
+
+  const auto decor_support_opt = primary_display->GetDisplayDecorationSupport();
+  ASSERT_TRUE(decor_support_opt.has_value());
+  const DisplayDecorationSupport decor_support = decor_support_opt.value_or(
+      DisplayDecorationSupport{});
+
+  const auto decor_hal_format_opt = BufferFormatToHalPixelFormat(
+      decor_support.format);
+  ASSERT_TRUE(decor_hal_format_opt.has_value());
+  const android::PixelFormat decor_hal_format = decor_hal_format_opt.value_or(
+      android::PIXEL_FORMAT_UNKNOWN);
+
+  ASSERT_TRUE(primary_display->CreateLayer(kFirstLayerId));
+  ASSERT_TRUE(primary_display->CreateLayer(kSecondLayerId));
+  HwcLayer* base_layer = primary_display->get_layer(kFirstLayerId);
+  HwcLayer* decor_layer = primary_display->get_layer(kSecondLayerId);
+  ASSERT_NE(base_layer, nullptr);
+  ASSERT_NE(decor_layer, nullptr);
+
+  auto base_buf = AllocateBuffer(display_width, display_height);
+  ASSERT_TRUE(base_buf.IsValid());
+  ASSERT_TRUE(
+      FillRgbaBuffer(base_buf, display_width, display_height, kSolidBlue));
+
+  auto decor_buf = AllocateBuffer(display_width, display_height,
+                                  decor_hal_format);
+  ASSERT_TRUE(decor_buf.IsValid());
+  if (decor_support.format == BufferFormat::kR8) {
+    ASSERT_TRUE(FillR8CornerMaskBuffer(decor_buf, display_width, display_height,
+                                       decor_support.alpha_interpretation));
+  }
+
+  // Provide a client target buffer to accommodate client composition fallback
+  // until steady state is reached.
+  auto client_buf = AllocateBuffer(display_width, display_height);
+  ASSERT_TRUE(client_buf.IsValid());
+  ASSERT_TRUE(
+      FillRgbaBuffer(client_buf, display_width, display_height, kSolidBlue));
+  ASSERT_TRUE(SetFullscreenClientTarget(client_buf));
+
+  auto imported_base = ImportLayerBuffer(base_buf);
+  auto imported_decor = ImportLayerBuffer(decor_buf);
+  ASSERT_TRUE(imported_base.has_value());
+  ASSERT_TRUE(imported_decor.has_value());
+
+  HwcLayer::LayerProperties base_props;
+  base_props.buffer = imported_base;
+  base_props.blend_mode = BufferBlendMode::kNone;
+  base_props.colorspace = HwcColorspace::kBt709;
+  base_props.sample_range = BufferSampleRange::kFullRange;
+  base_props.transfer_func = TransferFunction::kSrgb;
+  base_props.composition_type = CompositionType::kDevice;
+  base_props.display_frame = FullscreenDisplayFrame();
+  base_props.source_crop = FullscreenSourceCrop();
+  base_props.z_order = kBaseZOrder;
+  base_props.alpha = kAlphaOpaque;
+  base_layer->SetLayerProperties(base_props);
+
+  HwcLayer::LayerProperties decor_props;
+  decor_props.buffer = imported_decor;
+  decor_props.blend_mode = BufferBlendMode::kPreMult;
+  decor_props.colorspace = HwcColorspace::kBt709;
+  decor_props.sample_range = BufferSampleRange::kFullRange;
+  decor_props.transfer_func = TransferFunction::kSrgb;
+  decor_props.composition_type = CompositionType::kDisplayDecoration;
+  decor_props.display_frame = FullscreenDisplayFrame();
+  decor_props.source_crop = FullscreenSourceCrop();
+  decor_props.z_order = kBaseZOrder + 1;
+  decor_props.alpha = kAlphaOpaque;
+  decor_layer->SetLayerProperties(decor_props);
+
+  // SDM encodes certain static layer assets (such as R_8 Rounded Corner /
+  // DISPLAY_DECORATION masks) asynchronously on a background worker thread and
+  // falls back to client composition on initial frames until the RLE mask is
+  // ready. Waiting on `present_fence` paces each retry to the display's
+  // refresh rate.
+  ASSERT_TRUE(PresentUntilSteadyState(kMaxRcMaskReadyFrames))
+      << "DISPLAY_DECORATION layer did not settle within "
+      << kMaxRcMaskReadyFrames << " frames";
+
+  EXPECT_EQ(base_layer->GetValidatedType(), CompositionType::kDevice);
+  EXPECT_EQ(decor_layer->GetValidatedType(),
+            CompositionType::kDisplayDecoration);
+
+  // Note: A concurrent writeback (CWB) pixel readback check is intentionally
+  // omitted here. SDM's CWB taps the Layer Mixer output prior to the downstream
+  // hardware Rounded Corner (RC) post-processing block, so writeback buffers do
+  // not capture DISPLAY_DECORATION masking.
 }
 
 }  // namespace

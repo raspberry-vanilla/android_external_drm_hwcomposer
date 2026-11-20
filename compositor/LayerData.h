@@ -39,7 +39,8 @@ enum class CompositionType {
   kDevice,
   kSolidColor,
   kCursor,
-  kDeviceOccluded
+  kDeviceOccluded,
+  kDisplayDecoration,
 };
 
 enum class TransferFunction : int32_t {

@@ -60,8 +60,36 @@ enum DisplayError {
   kErrorConfigMismatch,
 };
 
+using Display = uint64_t;
 using LayerId = int64_t;
 using nsecs_t = int64_t;
+
+enum SDMAlphaInterpretation {
+  COVERAGE = 0,
+  MASK = 1,
+};
+
+enum SDMCompositionType {
+  COMP_INVALID = 0,
+  COMP_CLIENT = 1,
+  COMP_DEVICE = 2,
+  COMP_SOLID_COLOR = 3,
+  COMP_CURSOR = 4,
+  COMP_SIDEBAND = 5,
+  COMP_DISPLAY_DECORATION = 6,
+};
+
+enum SDMPixelFormat {
+  PIXEL_FORMAT_UNSPECIFIED = 0,
+  PIXEL_FORMAT_RGBA_8888 = 0x1,
+  PIXEL_FORMAT_RGBX_8888 = 0x2,
+  PIXEL_FORMAT_RGB_888 = 0x3,
+  PIXEL_FORMAT_RGB_565 = 0x4,
+  PIXEL_FORMAT_BGRA_8888 = 0x5,
+  PIXEL_FORMAT_RGBA_FP16 = 0x16,
+  PIXEL_FORMAT_RGBA_1010102 = 0x2B,
+  PIXEL_FORMAT_R_8 = 0x38,
+};
 
 enum {
   SYSTEM_TIME_MONOTONIC = 1,

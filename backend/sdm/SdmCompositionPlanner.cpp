@@ -62,7 +62,10 @@ enum class SDMLayerComposition : int32_t {
   kClient = 1,
   kDevice = 2,
   kSolidColor = 3,
-  kCursor = 4
+  kCursor = 4,
+  // 5 corresponds to HWC3 Composition::SIDEBAND
+  // (sdm::SDMCompositionType::COMP_SIDEBAND), which is unsupported.
+  kDisplayDecoration = 6,
 };
 
 CompositionType SdmCompositionTypeToDrmHwc(int32_t sdm_composition_type) {
@@ -77,6 +80,8 @@ CompositionType SdmCompositionTypeToDrmHwc(int32_t sdm_composition_type) {
       return CompositionType::kSolidColor;
     case static_cast<int32_t>(SDMLayerComposition::kCursor):
       return CompositionType::kCursor;
+    case static_cast<int32_t>(SDMLayerComposition::kDisplayDecoration):
+      return CompositionType::kDisplayDecoration;
     default:
       break;
   }
@@ -171,9 +176,9 @@ SdmCompositionPlanner::SdmCompositionPlanner(
 SdmCompositionPlanner::~SdmCompositionPlanner() {
   if (!layer_mappings_.empty()) {
     draw_cycle_intf_->WaitForDrawCycleToComplete(sdm_display_id_);
-    for (const auto& [_, sdm_layer_id] : layer_mappings_) {
+    for (const auto& [_, layer_state] : layer_mappings_) {
       auto display_error = layer_intf_->DestroyLayer(sdm_display_id_,
-                                                     sdm_layer_id);
+                                                     layer_state.id);
       ALOGE_IF(display_error != sdm::kErrorNone,
                "DestroyLayer failed during deconstruction: %s",
                ErrorToString(display_error).c_str());
@@ -233,7 +238,7 @@ auto SdmCompositionPlanner::ValidateDisplay(const ICompositorDisplay* display)
     for (auto& [layer, composition_type] : composition_type_map) {
       composition_type = CompositionType::kClient;
       if (auto it = layer_mappings_.find(layer); it != layer_mappings_.end()) {
-        UpdateCompositionType(it->second, CompositionType::kClient);
+        UpdateCompositionType(it->second.id, CompositionType::kClient);
       }
     }
     if (!layer_mappings_.empty()) {
@@ -363,9 +368,11 @@ auto SdmCompositionPlanner::ValidateDisplay(const ICompositorDisplay* display)
   bool has_client = false;
   for (const auto [layer, composition_type] : composition_type_map) {
     switch (composition_type) {
-      // Represent Device and Cursor composition in the plan.
+      // Represent Device, Cursor, and DisplayDecoration composition in the
+      // plan.
       case CompositionType::kDevice:
       case CompositionType::kCursor:
+      case CompositionType::kDisplayDecoration:
         composition_plan->plan.emplace_back(LayerData(layer->GetLayerData()),
                                             nullptr,
                                             static_cast<int>(
@@ -424,7 +431,7 @@ void SdmCompositionPlanner::UpdateLayerMapping(
       ALOGE("CreateLayer failed: %s", ErrorToString(display_error).c_str());
       continue;
     }
-    layer_mappings_[layer] = new_sdm_layer_id;
+    layer_mappings_[layer] = SdmLayerState{.id = new_sdm_layer_id};
   }
 
   // New layers have been added, and stale layers have not yet been destroyed.
@@ -444,7 +451,7 @@ void SdmCompositionPlanner::UpdateLayerMapping(
       }
 
       auto display_error = layer_intf_->DestroyLayer(sdm_display_id_,
-                                                     it->second);
+                                                     it->second.id);
       ALOGE_IF(display_error != sdm::kErrorNone, "DestroyLayer failed: %s",
                ErrorToString(display_error).c_str());
       it = layer_mappings_.erase(it);
@@ -506,15 +513,17 @@ void SdmCompositionPlanner::UpdateReadbackBuffer(
 void SdmCompositionPlanner::UpdateLayer(const HwcLayer* hwc_layer,
                                         CompositionType composition_type,
                                         uint32_t z_order) {
-  if (layer_mappings_.count(hwc_layer) == 0) {
+  auto layer_it = layer_mappings_.find(hwc_layer);
+  if (layer_it == layer_mappings_.end()) {
     ALOGE("couldn't find sdm layer for hwc layer");
     return;
   }
-  int64_t sdm_layer_id = layer_mappings_[hwc_layer];
+  SdmLayerState& layer_state = layer_it->second;
+  SDMLayerId sdm_layer_id = layer_state.id;
   const LayerData& layer_data = hwc_layer->GetLayerData();
 
   // Update all relevant layer properties.
-  UpdateLayerBuffer(sdm_layer_id, layer_data);
+  UpdateLayerBuffer(layer_state, composition_type, layer_data);
   UpdateLayerBlendMode(sdm_layer_id, layer_data);
   UpdateLayerDisplayFrame(sdm_layer_id, layer_data);
   UpdateLayerSolidColor(sdm_layer_id, layer_data);
@@ -530,13 +539,21 @@ void SdmCompositionPlanner::UpdateLayer(const HwcLayer* hwc_layer,
   // TODO: visible region, and others.
 }
 
-void SdmCompositionPlanner::UpdateLayerBuffer(SDMLayerId sdm_layer_id,
+void SdmCompositionPlanner::UpdateLayerBuffer(SdmLayerState& layer_state,
+                                              CompositionType composition_type,
                                               const LayerData& layer_data) {
   if (!layer_data.bi.has_value()) {
     return;
   }
   if (layer_data.bi->fds_shared == nullptr) {
     ALOGE("layer_data.fds_shared is null");
+    return;
+  }
+  // Calling SetLayerBuffer on unchanged display decoration frames causes
+  // SDMLayer to re-dup planes[0].fd and invalidates SDM's cached RC masks,
+  // forcing client composition.
+  if (composition_type == CompositionType::kDisplayDecoration &&
+      layer_data.bi->fds_shared == layer_state.last_buffer.lock()) {
     return;
   }
   std::shared_ptr<SnapAllocHandle>
@@ -549,11 +566,14 @@ void SdmCompositionPlanner::UpdateLayerBuffer(SDMLayerId sdm_layer_id,
                                        "acquire_fence");
   }
   auto display_error = layer_intf_->SetLayerBuffer(sdm_display_id_,
-                                                   sdm_layer_id,
+                                                   layer_state.id,
                                                    snap_handle->GetSnapHandle(),
                                                    acquire_fence);
-  ALOGE_IF(display_error != sdm::kErrorNone, "SetLayerBuffer failed: %s",
-           ErrorToString(display_error).c_str());
+  if (display_error != sdm::kErrorNone) {
+    ALOGE("SetLayerBuffer failed: %s", ErrorToString(display_error).c_str());
+    return;
+  }
+  layer_state.last_buffer = layer_data.bi->fds_shared;
 }
 
 void SdmCompositionPlanner::UpdateLayerBlendMode(SDMLayerId sdm_layer_id,
@@ -703,6 +723,9 @@ void SdmCompositionPlanner::UpdateCompositionType(
     case CompositionType::kCursor:
       sdm_composition_type = SDMLayerComposition::kCursor;
       break;
+    case CompositionType::kDisplayDecoration:
+      sdm_composition_type = SDMLayerComposition::kDisplayDecoration;
+      break;
     case CompositionType::kInvalid:
       sdm_composition_type = SDMLayerComposition::kInvalid;
       break;
@@ -766,8 +789,8 @@ void SdmCompositionPlanner::UpdateLayerSurfaceDamage(
 }
 
 const HwcLayer* SdmCompositionPlanner::GetHwcLayer(SDMLayerId layer_id) const {
-  for (const auto& [hwc_layer, sdm_layer_id] : layer_mappings_) {
-    if (sdm_layer_id == layer_id) {
+  for (const auto& [hwc_layer, layer_state] : layer_mappings_) {
+    if (layer_state.id == layer_id) {
       return hwc_layer;
     }
   }

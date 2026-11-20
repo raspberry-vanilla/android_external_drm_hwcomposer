@@ -739,6 +739,7 @@ auto HwcDisplay::PresentStagedComposition(
         break;
       case CompositionType::kDevice:
       case CompositionType::kCursor:
+      case CompositionType::kDisplayDecoration:
         ++stats.used_plane_count;
         break;
       case CompositionType::kSolidColor:
@@ -2150,7 +2151,8 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
         // correctness of the displayed frame.
         break;
       case CompositionType::kSolidColor:
-        // Skip solid color layers
+      case CompositionType::kDisplayDecoration:
+        // Skip solid color and display decoration layers
         continue;
       case CompositionType::kInvalid:
         ALOGE("Invalid layer type: %d", static_cast<int>(type));
@@ -2455,6 +2457,18 @@ auto HwcDisplay::GetWritebackBufferAttributes() const
                                : BufferFormat::kRgba8888,
       .colorspace = HwcColorspace::kBt709,
   };
+}
+
+auto HwcDisplay::GetDisplayDecorationSupport() const
+    -> std::optional<DisplayDecorationSupport> {
+  if (IsInHeadlessMode() || is_virtual_ ||
+      !pipeline_->connector->Get()->IsInternal()) {
+    return std::nullopt;
+  }
+  if (pipeline_->capabilities) {
+    return pipeline_->capabilities->GetDisplayDecorationSupport();
+  }
+  return std::nullopt;
 }
 
 bool HwcDisplay::SetWritebackBuffer(const WritebackBuffer &buffer) {

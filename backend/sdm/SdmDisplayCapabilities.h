@@ -42,6 +42,8 @@ class SdmDisplayCapabilities : public BackendDisplayCapabilities {
 
   std::optional<bool> GetWritebackSupportOverride() const override;
   std::optional<WritebackAttributes> GetWritebackAttributes() const override;
+  std::optional<DisplayDecorationSupport> GetDisplayDecorationSupport()
+      const override;
   std::optional<bool> GetHardwareColorTransformOverride() const override;
   std::optional<std::vector<ColorMode>> GetColorModeOverrides() const override;
   std::vector<DrmMode> FilterModes(
@@ -49,10 +51,13 @@ class SdmDisplayCapabilities : public BackendDisplayCapabilities {
   std::optional<std::vector<Hdr>> GetHdrTypesOverride() const override;
 
  private:
+  std::optional<DisplayDecorationSupport> QueryDisplayDecorationSupport() const;
+
   const SdmAtomicStateManager* state_manager_;
   sdm::SDMDisplayCapsIntf* caps_intf_;
   sdm::SDMDisplaySettingsIntf* settings_intf_;
   uint64_t sdm_display_id_;
+  std::optional<DisplayDecorationSupport> display_decoration_support_;
 };
 
 }  // namespace android::drm_hwcomposer
