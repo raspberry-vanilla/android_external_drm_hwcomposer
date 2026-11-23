@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -99,10 +100,35 @@ std::vector<LayerMapping> InvalidToClientLayers(
   return new_mapping;
 }
 
+// |layers| must not have any kInvalid types as this function needs to compute
+// the client composition range.
+std::vector<const HwcLayer*> ToPunchedOutLayers(
+    const std::vector<LayerMapping>& layers) {
+  uint32_t top_client_z = 0;
+  for (const auto& [layer, composition_type, _] : layers) {
+    if (composition_type == CompositionType::kClient) {
+      top_client_z = std::max(top_client_z, layer->GetZOrder());
+    }
+  }
+
+  std::vector<const HwcLayer*> punched_out_layers;
+  for (const auto& [layer, composition_type, punched_out] : layers) {
+    // Layer already above the client target doesn't need to hole punch. That
+    // would just make things wrong!
+    if (punched_out && layer->GetZOrder() < top_client_z &&
+        composition_type == CompositionType::kDevice) {
+      punched_out_layers.push_back(layer);
+    }
+  }
+  return punched_out_layers;
+}
+
 CompositionPlanner::ValidatedComposition CreateValidatedComposition(
     const std::vector<LayerMapping>& layers) {
-  CompositionPlanner::ValidatedComposition validated_composition = {
-      .composition_types = ToCompositionTypes(InvalidToClientLayers(layers))};
+  const std::vector<LayerMapping> test_layers = InvalidToClientLayers(layers);
+  CompositionPlanner::ValidatedComposition validated_composition =
+      {.composition_types = ToCompositionTypes(test_layers),
+       .punch_out_layers = ToPunchedOutLayers(test_layers)};
   return validated_composition;
 }
 
@@ -266,6 +292,12 @@ GenericLayerMapperCompositionPlanner::ValidateDisplay(
                                       validated_composition);
   }
 
+  {
+    auto new_layers = hole_punch_mapper_.AssignLayers(layers, validator);
+    commit_status = TestLayerMappings(std::move(new_layers), display, layers,
+                                      validated_composition);
+  }
+
   if (auto new_layers = leftover_mapper_.AssignLayers(layers, validator);
       new_layers != layers) {
     commit_status = TestLayerMappings(std::move(new_layers), display, layers,
@@ -288,7 +320,8 @@ GenericLayerMapperCompositionPlanner::ValidateDisplay(
       layers = cursor_mapper_.AssignLayers(layers, validator);
 
       ValidatedComposition new_composition = ValidatedComposition{
-          .composition_types = ToCompositionTypes(layers)};
+          .composition_types = ToCompositionTypes(layers),
+          .punch_out_layers = ToPunchedOutLayers(layers)};
       commit_status = display->TestComposition(new_composition);
       if (commit_status.success) {
         validated_composition = std::move(new_composition);
@@ -320,6 +353,7 @@ GenericLayerMapperCompositionPlanner::CreateFlattenedComposition(
   return ValidatedComposition{.composition_types = ToCompositionTypes(
                                   force_client_composition_mapper_
                                       .AssignLayers(layers, NoOpValidator)),
+                              .punch_out_layers = {},
                               .composition_plan = nullptr,
                               .flatten_reason = flatten_reason};
 }
@@ -349,8 +383,10 @@ CompositionType GenericLayerMapperCompositionPlanner::GetCursorCompositionType(
                              .AssignLayers(layers, NoOpValidator);
     test_mappings.back().composition_type = CompositionType::kCursor;
 
-    ValidatedComposition cursor_composition{
-        .composition_types = ToCompositionTypes(test_mappings)};
+    ValidatedComposition
+        cursor_composition{.composition_types = ToCompositionTypes(
+                               test_mappings),
+                           .punch_out_layers = {}};
     return display->TestComposition(cursor_composition).success
                ? CompositionType::kCursor
                : fallback_type;

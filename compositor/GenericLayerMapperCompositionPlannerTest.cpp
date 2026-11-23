@@ -22,16 +22,19 @@
 #include <drm/drm_fourcc.h>
 #include <xf86drmMode.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include "bufferinfo/BufferInfo.h"
 #include "compositor/CompositionPlanner.h"
 #include "compositor/CompositorTestUtils.h"
 #include "compositor/DisplayInfo.h"
 #include "compositor/GenericLayerMapperCompositionPlanner.h"
 #include "compositor/LayerData.h"
+#include "compositor/mapper/LayerMapper.h"
 #include "drm/CommitStatus.h"
 #include "drm/DrmDevice.h"
 #include "drm/DrmPlane.h"
@@ -51,6 +54,10 @@ using ::testing::Pair;
 using ::testing::Return;
 using ::testing::ReturnRef;
 using ::testing::ReturnRefOfCopy;
+
+#ifndef DRM_FORMAT_P010
+#define DRM_FORMAT_P010 fourcc_code('P', '0', '1', '0')
+#endif
 
 constexpr float kOpaque = 1.0F;
 constexpr float kLayerCached = 0.0F;
@@ -1678,6 +1685,460 @@ TEST(GenericLayerMapperCompositionPlannerTest,
   EXPECT_EQ(composition.composition_types,
             (CompositionPlanner::CompositionTypeMap{
                 {&decor_layer, CompositionType::kClient}}));
+}
+
+TEST(GenericLayerMapperCompositionPlannerTest, HolePunchSandwichedUnderlay) {
+  GenericLayerMapperCompositionPlanner planner;
+  MockCompositorDisplay mock_display;
+
+  HwcLayer
+      wallpaper = CompositorTestUtils::CreateLayer(&mock_display,
+                                                   IRect{.left = 0,
+                                                         .top = 0,
+                                                         .right = 1920,
+                                                         .bottom = 1080},
+                                                   /*z_order=*/0,
+                                                   CompositionType::kDevice,
+                                                   /*alpha=*/kOpaque);
+  HwcLayer
+      window_shadow = CompositorTestUtils::CreateLayer(&mock_display,
+                                                       IRect{.left = 200,
+                                                             .top = 150,
+                                                             .right = 1480,
+                                                             .bottom = 870},
+                                                       /*z_order=*/1,
+                                                       CompositionType::kClient,
+                                                       /*alpha=*/kOpaque);
+  HwcLayer sandwiched_video = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 200, .top = 150, .right = 1480, .bottom = 870},
+                  /*z_order=*/2, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_NV12,
+                  /*is_active=*/true);
+  HwcLayer
+      window_decor = CompositorTestUtils::CreateLayer(&mock_display,
+                                                      IRect{.left = 200,
+                                                            .top = 120,
+                                                            .right = 1480,
+                                                            .bottom = 150},
+                                                      /*z_order=*/3,
+                                                      CompositionType::kClient,
+                                                      /*alpha=*/kOpaque);
+  HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
+                                                     IRect{.left = 0,
+                                                           .top = 0,
+                                                           .right = 32,
+                                                           .bottom = 32},
+                                                     /*z_order=*/4,
+                                                     CompositionType::kCursor);
+
+  EXPECT_CALL(mock_display, GetOrderLayersByZPos())
+      .WillOnce(Return(std::vector<const HwcLayer*>{&wallpaper, &window_shadow,
+                                                    &sandwiched_video,
+                                                    &window_decor, &cursor}));
+
+  EXPECT_CALL(mock_display, GetLastPresentedComposition())
+      .WillRepeatedly(ReturnRefOfCopy(PresentedCompositionCache()));
+
+  EXPECT_CALL(mock_display, GetFlatCon()).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(mock_display, CtmByGpu()).WillRepeatedly(Return(false));
+  EXPECT_CALL(mock_display, ForcedScalingWithGpu())
+      .WillRepeatedly(Return(false));
+
+  FakeDrmDevice device;
+  std::shared_ptr<FakeDrmPlane>
+      cursor_plane = std::make_shared<FakeDrmPlane>(device,
+                                                    DRM_PLANE_TYPE_CURSOR,
+                                                    /*is_valid=*/true);
+
+  EXPECT_CALL(mock_display, GetNumAvailablePlanes()).WillRepeatedly(Return(4));
+  EXPECT_CALL(mock_display, GetCursorPlane())
+      .WillRepeatedly(Return(cursor_plane->BindPipeline(nullptr)));
+  EXPECT_CALL(mock_display, GetColorTransformMatrix())
+      .WillRepeatedly(Return(kIdentityCtm));
+  EXPECT_CALL(mock_display, CursorPlaneNeedsColorPipeline(_))
+      .WillOnce(Return(false));
+
+  EXPECT_CALL(mock_display, TestComposition(_))
+      .WillRepeatedly(Return(CommitStatus::Success()));
+
+  auto [composition, _] = planner.ValidateDisplay(&mock_display);
+
+  EXPECT_EQ(composition.composition_types,
+            (CompositionPlanner::
+                 CompositionTypeMap{{&wallpaper, CompositionType::kClient},
+                                    {&window_shadow, CompositionType::kClient},
+                                    {&sandwiched_video,
+                                     CompositionType::kDevice},
+                                    {&window_decor, CompositionType::kClient},
+                                    {&cursor, CompositionType::kCursor}}));
+  EXPECT_EQ(composition.punch_out_layers,
+            (std::vector<const HwcLayer*>{&sandwiched_video}));
+  EXPECT_TRUE(composition.cursor_plane_validated);
+}
+
+TEST(GenericLayerMapperCompositionPlannerTest,
+     UnderlayTakesPrecedenceOverHolePunch) {
+  GenericLayerMapperCompositionPlanner planner;
+  MockCompositorDisplay mock_display;
+
+  // Natural underlay at the bottom is smaller and inactive, so it has a lower
+  // hole-punch priority score than |sandwiched_video|, yet UnderlayMapper runs
+  // before HolePunchUnderlayMapper and claims the sole overlay plane.
+  HwcLayer natural_underlay = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 400, .top = 400, .right = 700, .bottom = 700},
+                  /*z_order=*/0, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_NV12,
+                  /*is_active=*/false);
+  HwcLayer
+      wallpaper = CompositorTestUtils::CreateLayer(&mock_display,
+                                                   IRect{.left = 0,
+                                                         .top = 0,
+                                                         .right = 1920,
+                                                         .bottom = 1080},
+                                                   /*z_order=*/1,
+                                                   CompositionType::kClient,
+                                                   /*alpha=*/kOpaque);
+  HwcLayer sandwiched_video = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 200, .top = 150, .right = 1480, .bottom = 870},
+                  /*z_order=*/2, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_NV12,
+                  /*is_active=*/true);
+  HwcLayer
+      window_decor = CompositorTestUtils::CreateLayer(&mock_display,
+                                                      IRect{.left = 0,
+                                                            .top = 0,
+                                                            .right = 1920,
+                                                            .bottom = 52},
+                                                      /*z_order=*/3,
+                                                      CompositionType::kClient,
+                                                      /*alpha=*/kOpaque);
+  HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
+                                                     IRect{.left = 0,
+                                                           .top = 0,
+                                                           .right = 32,
+                                                           .bottom = 32},
+                                                     /*z_order=*/4,
+                                                     CompositionType::kCursor);
+
+  EXPECT_CALL(mock_display, GetOrderLayersByZPos())
+      .WillOnce(
+          Return(std::vector<const HwcLayer*>{&natural_underlay, &wallpaper,
+                                              &sandwiched_video, &window_decor,
+                                              &cursor}));
+
+  EXPECT_CALL(mock_display, GetLastPresentedComposition())
+      .WillRepeatedly(ReturnRefOfCopy(PresentedCompositionCache()));
+
+  EXPECT_CALL(mock_display, GetFlatCon()).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(mock_display, CtmByGpu()).WillRepeatedly(Return(false));
+  EXPECT_CALL(mock_display, ForcedScalingWithGpu())
+      .WillRepeatedly(Return(false));
+
+  FakeDrmDevice device;
+  std::shared_ptr<FakeDrmPlane>
+      cursor_plane = std::make_shared<FakeDrmPlane>(device,
+                                                    DRM_PLANE_TYPE_CURSOR,
+                                                    /*is_valid=*/true);
+
+  // 1 plane for client target + 1 plane for a single underlay.
+  EXPECT_CALL(mock_display, GetNumAvailablePlanes()).WillRepeatedly(Return(2));
+  EXPECT_CALL(mock_display, GetCursorPlane())
+      .WillRepeatedly(Return(cursor_plane->BindPipeline(nullptr)));
+  EXPECT_CALL(mock_display, GetColorTransformMatrix())
+      .WillRepeatedly(Return(kIdentityCtm));
+  EXPECT_CALL(mock_display, CursorPlaneNeedsColorPipeline(_))
+      .WillOnce(Return(false));
+
+  EXPECT_CALL(mock_display, TestComposition(_))
+      .WillRepeatedly(Return(CommitStatus::Success()));
+
+  auto [composition, _] = planner.ValidateDisplay(&mock_display);
+
+  EXPECT_EQ(composition.composition_types,
+            (CompositionPlanner::
+                 CompositionTypeMap{{&natural_underlay,
+                                     CompositionType::kDevice},
+                                    {&wallpaper, CompositionType::kClient},
+                                    {&sandwiched_video,
+                                     CompositionType::kClient},
+                                    {&window_decor, CompositionType::kClient},
+                                    {&cursor, CompositionType::kCursor}}));
+  EXPECT_TRUE(composition.punch_out_layers.empty());
+  EXPECT_TRUE(composition.cursor_plane_validated);
+}
+
+TEST(GenericLayerMapperCompositionPlannerTest,
+     HolePunchCoexistsWithHotspotUnderlayAndLayerCaching) {
+  GenericLayerMapperCompositionPlanner planner;
+  MockCompositorDisplay mock_display;
+
+  HwcLayer underlayed_hotspot = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 400, .top = 400, .right = 900, .bottom = 900},
+                  /*z_order=*/0, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_RGBA8888,
+                  /*is_active=*/true);
+  HwcLayer
+      wallpaper = CompositorTestUtils::CreateLayer(&mock_display,
+                                                   IRect{.left = 0,
+                                                         .top = 0,
+                                                         .right = 1920,
+                                                         .bottom = 1080},
+                                                   /*z_order=*/1,
+                                                   CompositionType::kDevice,
+                                                   /*alpha=*/kOpaque);
+  HwcLayer
+      window_cached = CompositorTestUtils::CreateLayer(&mock_display,
+                                                       IRect{.left = 300,
+                                                             .top = 300,
+                                                             .right = 900,
+                                                             .bottom = 900},
+                                                       /*z_order=*/2,
+                                                       CompositionType::kDevice,
+                                                       /*alpha=*/kLayerCached);
+  HwcLayer sandwiched_p010 = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 100, .top = 100, .right = 700, .bottom = 500},
+                  /*z_order=*/3, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_P010,
+                  /*is_active=*/false);
+  HwcLayer
+      status_bar = CompositorTestUtils::CreateLayer(&mock_display,
+                                                    IRect{.left = 0,
+                                                          .top = 0,
+                                                          .right = 1920,
+                                                          .bottom = 52},
+                                                    /*z_order=*/4,
+                                                    CompositionType::kClient,
+                                                    /*alpha=*/kOpaque);
+  HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
+                                                     IRect{.left = 0,
+                                                           .top = 0,
+                                                           .right = 32,
+                                                           .bottom = 32},
+                                                     /*z_order=*/5,
+                                                     CompositionType::kCursor);
+
+  EXPECT_CALL(mock_display, GetOrderLayersByZPos())
+      .WillOnce(
+          Return(std::vector<const HwcLayer*>{&underlayed_hotspot, &wallpaper,
+                                              &window_cached, &sandwiched_p010,
+                                              &status_bar, &cursor}));
+
+  EXPECT_CALL(mock_display, GetLastPresentedComposition())
+      .WillRepeatedly(ReturnRefOfCopy(PresentedCompositionCache()));
+
+  EXPECT_CALL(mock_display, GetFlatCon()).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(mock_display, CtmByGpu()).WillRepeatedly(Return(false));
+  EXPECT_CALL(mock_display, ForcedScalingWithGpu())
+      .WillRepeatedly(Return(false));
+
+  FakeDrmDevice device;
+  std::shared_ptr<FakeDrmPlane>
+      cursor_plane = std::make_shared<FakeDrmPlane>(device,
+                                                    DRM_PLANE_TYPE_CURSOR,
+                                                    /*is_valid=*/true);
+
+  // 1 plane for hotspot underlay + 1 plane for hole-punched P010 + 1 plane for
+  // client target; kDeviceOccluded does not consume a plane.
+  EXPECT_CALL(mock_display, GetNumAvailablePlanes()).WillRepeatedly(Return(3));
+  EXPECT_CALL(mock_display, GetCursorPlane())
+      .WillRepeatedly(Return(cursor_plane->BindPipeline(nullptr)));
+  EXPECT_CALL(mock_display, GetColorTransformMatrix())
+      .WillRepeatedly(Return(kIdentityCtm));
+  EXPECT_CALL(mock_display, CursorPlaneNeedsColorPipeline(_))
+      .WillOnce(Return(false));
+
+  EXPECT_CALL(mock_display, TestComposition(_))
+      .WillRepeatedly(Return(CommitStatus::Success()));
+
+  auto [composition, _] = planner.ValidateDisplay(&mock_display);
+
+  EXPECT_EQ(composition.composition_types,
+            (CompositionPlanner::
+                 CompositionTypeMap{{&underlayed_hotspot,
+                                     CompositionType::kDevice},
+                                    {&wallpaper, CompositionType::kClient},
+                                    {&window_cached,
+                                     CompositionType::kDeviceOccluded},
+                                    {&sandwiched_p010,
+                                     CompositionType::kDevice},
+                                    {&status_bar, CompositionType::kClient},
+                                    {&cursor, CompositionType::kCursor}}));
+  EXPECT_EQ(composition.punch_out_layers,
+            (std::vector<const HwcLayer*>{&sandwiched_p010}));
+  EXPECT_TRUE(composition.cursor_plane_validated);
+}
+
+TEST(GenericLayerMapperCompositionPlannerTest,
+     HolePunchCandidateAboveClientLayersNotPunchedOut) {
+  GenericLayerMapperCompositionPlanner planner;
+  MockCompositorDisplay mock_display;
+
+  HwcLayer
+      bottom_client = CompositorTestUtils::CreateLayer(&mock_display,
+                                                       IRect{.left = 0,
+                                                             .top = 0,
+                                                             .right = 1920,
+                                                             .bottom = 1080},
+                                                       /*z_order=*/0,
+                                                       CompositionType::kClient,
+                                                       /*alpha=*/kOpaque);
+  HwcLayer sandwiched_video = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 200, .top = 150, .right = 1480, .bottom = 870},
+                  /*z_order=*/1, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_NV12,
+                  /*is_active=*/true);
+  HwcLayer
+      top_client = CompositorTestUtils::CreateLayer(&mock_display,
+                                                    IRect{.left = 200,
+                                                          .top = 120,
+                                                          .right = 1480,
+                                                          .bottom = 150},
+                                                    /*z_order=*/2,
+                                                    CompositionType::kClient,
+                                                    /*alpha=*/kOpaque);
+  // Promoted by HolePunchUnderlayMapper, but sits above all client-composited
+  // layers so it can stay kDevice as a regular overlay without hole punching.
+  HwcLayer top_opaque_overlay = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 1500,
+                        .top = 800,
+                        .right = 1850,
+                        .bottom = 1020},
+                  /*z_order=*/3, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_ABGR8888,
+                  /*is_active=*/true);
+  top_opaque_overlay.SetLayerProperties({.blend_mode = BufferBlendMode::kNone});
+  HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
+                                                     IRect{.left = 0,
+                                                           .top = 0,
+                                                           .right = 32,
+                                                           .bottom = 32},
+                                                     /*z_order=*/4,
+                                                     CompositionType::kCursor);
+
+  EXPECT_CALL(mock_display, GetOrderLayersByZPos())
+      .WillOnce(
+          Return(std::vector<const HwcLayer*>{&bottom_client, &sandwiched_video,
+                                              &top_client, &top_opaque_overlay,
+                                              &cursor}));
+
+  EXPECT_CALL(mock_display, GetLastPresentedComposition())
+      .WillRepeatedly(ReturnRefOfCopy(PresentedCompositionCache()));
+
+  EXPECT_CALL(mock_display, GetFlatCon()).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(mock_display, CtmByGpu()).WillRepeatedly(Return(false));
+  EXPECT_CALL(mock_display, ForcedScalingWithGpu())
+      .WillRepeatedly(Return(false));
+
+  FakeDrmDevice device;
+  std::shared_ptr<FakeDrmPlane>
+      cursor_plane = std::make_shared<FakeDrmPlane>(device,
+                                                    DRM_PLANE_TYPE_CURSOR,
+                                                    /*is_valid=*/true);
+
+  EXPECT_CALL(mock_display, GetNumAvailablePlanes()).WillRepeatedly(Return(4));
+  EXPECT_CALL(mock_display, GetCursorPlane())
+      .WillRepeatedly(Return(cursor_plane->BindPipeline(nullptr)));
+  EXPECT_CALL(mock_display, GetColorTransformMatrix())
+      .WillRepeatedly(Return(kIdentityCtm));
+  EXPECT_CALL(mock_display, CursorPlaneNeedsColorPipeline(_))
+      .WillOnce(Return(false));
+
+  EXPECT_CALL(mock_display, TestComposition(_))
+      .WillRepeatedly(Return(CommitStatus::Success()));
+
+  auto [composition, _] = planner.ValidateDisplay(&mock_display);
+
+  EXPECT_EQ(composition.composition_types,
+            (CompositionPlanner::
+                 CompositionTypeMap{{&bottom_client, CompositionType::kClient},
+                                    {&sandwiched_video,
+                                     CompositionType::kDevice},
+                                    {&top_client, CompositionType::kClient},
+                                    {&top_opaque_overlay,
+                                     CompositionType::kDevice},
+                                    {&cursor, CompositionType::kCursor}}));
+  EXPECT_EQ(composition.punch_out_layers,
+            (std::vector<const HwcLayer*>{&sandwiched_video}));
+  EXPECT_TRUE(composition.cursor_plane_validated);
+}
+
+TEST(GenericLayerMapperCompositionPlannerTest,
+     HolePunchRevertedWhenLeftoverMapperEliminatesClientComposition) {
+  GenericLayerMapperCompositionPlanner planner;
+  MockCompositorDisplay mock_display;
+
+  // |opaque_bottom| is promoted by HolePunchUnderlayMapper while
+  // |non_opaque_top| is still unmapped, then LeftoverLayerMapper promotes
+  // |non_opaque_top| to kDevice so no client composition remains.
+  HwcLayer
+      opaque_bottom = CompositorTestUtils::CreateLayer(&mock_display,
+                                                       IRect{.left = 0,
+                                                             .top = 0,
+                                                             .right = 1920,
+                                                             .bottom = 1080},
+                                                       /*z_order=*/0,
+                                                       CompositionType::kDevice,
+                                                       /*alpha=*/kOpaque,
+                                                       DRM_FORMAT_XRGB8888,
+                                                       /*is_active=*/true);
+  HwcLayer non_opaque_top = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 0, .top = 0, .right = 1920, .bottom = 52},
+                  /*z_order=*/1, CompositionType::kDevice,
+                  /*alpha=*/kOpaque, DRM_FORMAT_RGBA8888);
+  HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
+                                                     IRect{.left = 0,
+                                                           .top = 0,
+                                                           .right = 32,
+                                                           .bottom = 32},
+                                                     /*z_order=*/2,
+                                                     CompositionType::kCursor);
+
+  EXPECT_CALL(mock_display, GetOrderLayersByZPos())
+      .WillOnce(Return(std::vector<const HwcLayer*>{&opaque_bottom,
+                                                    &non_opaque_top, &cursor}));
+
+  EXPECT_CALL(mock_display, GetLastPresentedComposition())
+      .WillRepeatedly(ReturnRefOfCopy(PresentedCompositionCache()));
+
+  EXPECT_CALL(mock_display, GetFlatCon()).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(mock_display, CtmByGpu()).WillRepeatedly(Return(false));
+  EXPECT_CALL(mock_display, ForcedScalingWithGpu())
+      .WillRepeatedly(Return(false));
+
+  FakeDrmDevice device;
+  std::shared_ptr<FakeDrmPlane>
+      cursor_plane = std::make_shared<FakeDrmPlane>(device,
+                                                    DRM_PLANE_TYPE_CURSOR,
+                                                    /*is_valid=*/true);
+
+  EXPECT_CALL(mock_display, GetNumAvailablePlanes()).WillRepeatedly(Return(2));
+  EXPECT_CALL(mock_display, GetCursorPlane())
+      .WillRepeatedly(Return(cursor_plane->BindPipeline(nullptr)));
+  EXPECT_CALL(mock_display, GetColorTransformMatrix())
+      .WillRepeatedly(Return(kIdentityCtm));
+  EXPECT_CALL(mock_display, CursorPlaneNeedsColorPipeline(_))
+      .WillOnce(Return(false));
+
+  EXPECT_CALL(mock_display, TestComposition(_))
+      .WillRepeatedly(Return(CommitStatus::Success()));
+
+  auto [composition, _] = planner.ValidateDisplay(&mock_display);
+
+  EXPECT_EQ(composition.composition_types,
+            (CompositionPlanner::
+                 CompositionTypeMap{{&opaque_bottom, CompositionType::kDevice},
+                                    {&non_opaque_top, CompositionType::kDevice},
+                                    {&cursor, CompositionType::kCursor}}));
+  EXPECT_TRUE(composition.punch_out_layers.empty());
+  EXPECT_TRUE(composition.cursor_plane_validated);
 }
 }  // namespace android::drm_hwcomposer
 

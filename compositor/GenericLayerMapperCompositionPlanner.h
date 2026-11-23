@@ -21,6 +21,7 @@
 #include "compositor/CompositionPlanner.h"
 #include "compositor/mapper/CursorLayerMapper.h"
 #include "compositor/mapper/ForceClientCompositionLayerMapper.h"
+#include "compositor/mapper/HolePunchUnderlayMapper.h"
 #include "compositor/mapper/LayerCachingMapper.h"
 #include "compositor/mapper/LayerMapper.h"
 #include "compositor/mapper/LeftoverLayerMapper.h"
@@ -63,6 +64,7 @@ class GenericLayerMapperCompositionPlanner : public CompositionPlanner {
   LayerCachingMapper layer_caching_mapper_;
   LeftoverLayerMapper leftover_mapper_;
   UnderlayMapper underlay_mapper_;
+  HolePunchUnderlayMapper hole_punch_mapper_;
   LayerMapper::MappingValidator backend_validator_;
 };
 
