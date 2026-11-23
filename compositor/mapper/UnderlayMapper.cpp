@@ -29,7 +29,7 @@ namespace {
 // TODO: front-buffered layers should always be considered to be MAX_FPS
 bool IsUnderlayHotspot(const std::vector<LayerMapping>& layers) {
   bool has_layer_caching = false;
-  for (const auto& [layer, composition_type] : layers) {
+  for (const auto& [layer, composition_type, _] : layers) {
     if (composition_type == CompositionType::kDevice ||
         composition_type == CompositionType::kCursor) {
       continue;
@@ -51,7 +51,7 @@ bool IsUnderlayHotspot(const std::vector<LayerMapping>& layers) {
   // layer caching is enabled and the underlay candidate is very active while
   // all the other layers are inactive, then the underlay candidate should be
   // promoted.
-  const auto& [candidate_layer, candidate_composition_type] = layers.front();
+  const auto& [candidate_layer, candidate_composition_type, _] = layers.front();
   // TODO: inject clock for testing
   const auto now = std::chrono::steady_clock::now();
   const float underlay_fps = candidate_layer->GetLayerData()
@@ -64,7 +64,7 @@ bool IsUnderlayHotspot(const std::vector<LayerMapping>& layers) {
   }
 
   // NOLINTNEXTLINE(readability-use-anyofallof)
-  for (const auto& [layer, _] : layers) {
+  for (const auto& [layer, type, hole_punch] : layers) {
     // Skip the underlay itself
     if (layer == candidate_layer) {
       continue;
@@ -104,7 +104,7 @@ std::vector<LayerMapping> UnderlayMapper::AssignLayers(
 
   // Hole-punched underlay candidate from SurfaceFlinger, if present, will
   // always be at the bottom of the layer stack.
-  auto& [candidate_layer, candidate_composition_type] = new_mapping.front();
+  auto& [candidate_layer, candidate_composition_type, _] = new_mapping.front();
 
   // Only proceed for device composition eligible layers.
   const CompositionType sf_type = candidate_layer->GetSfType();

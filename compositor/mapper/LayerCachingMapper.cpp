@@ -28,7 +28,7 @@ std::vector<LayerMapping> LayerCachingMapper::AssignLayers(
     const std::vector<LayerMapping>& layers,
     const MappingValidator& /*validator*/) const {
   std::vector<LayerMapping> new_layers = layers;
-  for (auto& [layer, composition_type] : new_layers) {
+  for (auto& [layer, composition_type, _] : new_layers) {
     // Only proceed for device composition eligible layers.
     const CompositionType sf_type = layer->GetSfType();
     if (sf_type != CompositionType::kDevice &&

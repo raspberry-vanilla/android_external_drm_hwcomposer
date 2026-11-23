@@ -27,9 +27,17 @@ struct LayerMapping {
   const HwcLayer* layer = nullptr;
   CompositionType composition_type = CompositionType::kInvalid;
 
+  // Hole punch candidates are only candidates.
+  // Candidates can be changed to non-hole punched DEVICE composition if the
+  // layer is above all client composition layers, and thus does not require a
+  // hole punch.
+  bool is_hole_punch_candidate = false;
+
   constexpr bool operator==(const LayerMapping& rhs) const {
-    return layer == rhs.layer && composition_type == rhs.composition_type;
+    return layer == rhs.layer && composition_type == rhs.composition_type &&
+           is_hole_punch_candidate == rhs.is_hole_punch_candidate;
   }
+
   constexpr bool operator!=(const LayerMapping& rhs) const {
     return !(*this == rhs);
   }

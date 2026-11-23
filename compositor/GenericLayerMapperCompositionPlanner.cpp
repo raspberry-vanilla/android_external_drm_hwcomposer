@@ -59,7 +59,7 @@ std::vector<LayerMapping> CreateZOrderedLayerMapping(
 CompositionPlanner::CompositionTypeMap ToCompositionTypes(
     const std::vector<LayerMapping>& layers) {
   CompositionPlanner::CompositionTypeMap composition_types;
-  for (const auto& [layer, composition_type] : layers) {
+  for (const auto& [layer, composition_type, _] : layers) {
     composition_types[layer] = composition_type;
   }
   return composition_types;
@@ -90,7 +90,7 @@ bool IsCursorPlaneUsed(const std::vector<LayerMapping>& layers) {
 std::vector<LayerMapping> InvalidToClientLayers(
     const std::vector<LayerMapping>& layers) {
   std::vector<LayerMapping> new_mapping = layers;
-  for (auto& [_, composition_type] : new_mapping) {
+  for (auto& [_, composition_type, _2] : new_mapping) {
     if (composition_type == CompositionType::kInvalid) {
       composition_type = CompositionType::kClient;
     }
@@ -113,7 +113,7 @@ int CountRemainingPlanes(const ICompositorDisplay* display,
   int num_available_planes = static_cast<int>(display->GetNumAvailablePlanes());
 
   bool has_client_layers = false;
-  for (const auto& [_, composition_type] : layers) {
+  for (const auto& [_, composition_type, _2] : layers) {
     // Specifically exclude kDeviceOccluded as they don't use up planes.
     if (composition_type == CompositionType::kDevice) {
       // TODO: account for platform-specific layer costing.
@@ -175,7 +175,7 @@ CommitStatus TestLayerMappings(
 
 bool ValidateAgainstSfTypes(const std::vector<LayerMapping>& layers) {
   // NOLINTNEXTLINE(readability-use-anyofallof)
-  for (const auto& [layer, composition_type] : layers) {
+  for (const auto& [layer, composition_type, _] : layers) {
     // A layer can't be device composited if SurfaceFlinger requested client
     // composition.
     if (layer->GetSfType() == CompositionType::kClient &&
@@ -364,7 +364,7 @@ GenericLayerMapperCompositionPlanner::MapAllClientCompositionRequiredLayers(
     const ICompositorDisplay* display,
     const std::vector<LayerMapping>& layers) {
   std::vector<LayerMapping> new_layers = layers;
-  for (auto& [layer, composition_type] : new_layers) {
+  for (auto& [layer, composition_type, _] : new_layers) {
     if (MustBeClientComposited(display, layer)) {
       composition_type = CompositionType::kClient;
     }
