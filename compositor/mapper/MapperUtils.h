@@ -34,4 +34,6 @@ namespace android::drm_hwcomposer {
                                             const HwcLayer* cursor_layer);
 
 [[nodiscard]] bool IsVideoBufferFormat(const HwcLayer* layer);
+
+[[nodiscard]] bool IsOpaque(const HwcLayer* layer);
 }  // namespace android::drm_hwcomposer

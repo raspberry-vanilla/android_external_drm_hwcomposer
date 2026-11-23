@@ -380,6 +380,7 @@ cc_test_host {
         "compositor/mapper/LeftoverLayerMapper.cpp",
         "compositor/mapper/LeftoverLayerMapperTest.cpp",
         "compositor/mapper/MapperUtils.cpp",
+        "compositor/mapper/MapperUtilsTest.cpp",
         "compositor/mapper/UnderlayMapper.cpp",
         "compositor/mapper/UnderlayMapperTest.cpp",
         "drm/DrmAtomicCommitSink.cpp",
