@@ -79,6 +79,8 @@ UNITTEST_SRCS := \
 	compositor/mapper/CursorLayerMapperTest.cpp \
 	compositor/mapper/ForceClientCompositionLayerMapper.cpp \
 	compositor/mapper/ForceClientCompositionLayerMapperTest.cpp \
+	compositor/mapper/HolePunchUnderlayMapper.cpp \
+	compositor/mapper/HolePunchUnderlayMapperTest.cpp \
 	compositor/mapper/LayerCachingMapper.cpp \
 	compositor/mapper/LayerCachingMapperTest.cpp \
 	compositor/mapper/LeftoverLayerMapper.cpp \

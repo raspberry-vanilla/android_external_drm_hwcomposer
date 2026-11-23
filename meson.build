@@ -24,6 +24,7 @@ src_common = files(
     'compositor/ShortCircuitor.cpp',
     'compositor/mapper/CursorLayerMapper.cpp',
     'compositor/mapper/ForceClientCompositionLayerMapper.cpp',
+    'compositor/mapper/HolePunchUnderlayMapper.cpp',
     'compositor/mapper/LayerCachingMapper.cpp',
     'compositor/mapper/LeftoverLayerMapper.cpp',
     'compositor/mapper/MapperUtils.cpp',
