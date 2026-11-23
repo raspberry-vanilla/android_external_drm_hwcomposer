@@ -15,8 +15,6 @@
  */
 #include "compositor/mapper/UnderlayMapper.h"
 
-#include <drm/drm_fourcc.h>
-
 #include <chrono>
 #include <vector>
 
@@ -27,16 +25,6 @@
 
 namespace android::drm_hwcomposer {
 namespace {
-
-#ifndef DRM_FORMAT_P010
-#define DRM_FORMAT_P010 fourcc_code('P', '0', '1', '0')
-#endif
-
-bool IsVideoBufferFormat(const HwcLayer* layer) {
-  const auto& buffer_info = layer->GetLayerData().bi;
-  return buffer_info.has_value() && (buffer_info->format == DRM_FORMAT_NV12 ||
-                                     buffer_info->format == DRM_FORMAT_P010);
-}
 
 // TODO: front-buffered layers should always be considered to be MAX_FPS
 bool IsUnderlayHotspot(const std::vector<LayerMapping>& layers) {

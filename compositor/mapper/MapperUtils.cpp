@@ -15,6 +15,8 @@
  */
 #include "compositor/mapper/MapperUtils.h"
 
+#include <drm/drm_fourcc.h>
+
 #include <memory>
 
 #include "compositor/ICompositorDisplay.h"
@@ -23,6 +25,13 @@
 #include "hwc/HwcLayer.h"
 
 namespace android::drm_hwcomposer {
+namespace {
+
+#ifndef DRM_FORMAT_P010
+#define DRM_FORMAT_P010 fourcc_code('P', '0', '1', '0')
+#endif
+
+}  // namespace
 
 bool IsLayerCached(const HwcLayer& layer) {
   const float alpha = layer.GetLayerData().pi.alpha;
@@ -59,4 +68,11 @@ bool DisplayCanUseCursorPlane(const ICompositorDisplay* display,
          // TODO: Add a check for cursor plane color transform support.
          !display->CursorPlaneNeedsColorPipeline(*cursor_layer);
 }
+
+bool IsVideoBufferFormat(const HwcLayer* layer) {
+  const auto& buffer_info = layer->GetLayerData().bi;
+  return buffer_info.has_value() && (buffer_info->format == DRM_FORMAT_NV12 ||
+                                     buffer_info->format == DRM_FORMAT_P010);
+}
+
 };  // namespace android::drm_hwcomposer
