@@ -49,6 +49,7 @@ class SdmDisplayCapabilities : public BackendDisplayCapabilities {
   std::vector<DrmMode> FilterModes(
       const std::vector<DrmMode>& modes) const override;
   std::optional<std::vector<Hdr>> GetHdrTypesOverride() const override;
+  bool SkipHolePunchLayerReordering() const override;
 
  private:
   std::optional<DisplayDecorationSupport> QueryDisplayDecorationSupport() const;

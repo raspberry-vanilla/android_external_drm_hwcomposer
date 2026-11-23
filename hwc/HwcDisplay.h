@@ -443,7 +443,8 @@ class HwcDisplay : public ICompositorDisplay {
 
   // Creates a LayerToPlaneJoiningPlan for the given composition type map.
   std::unique_ptr<LayerToPlaneJoiningPlan> CreateLayerToPlaneJoiningPlan(
-      const CompositionPlanner::CompositionTypeMap &composition_types) const;
+      const CompositionPlanner::CompositionTypeMap &composition_types,
+      const std::vector<const HwcLayer *> &punch_out_layers) const;
 
   CommitStatus CommitStagedComposition(SharedFd &out_present_fence);
 

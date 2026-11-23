@@ -3987,6 +3987,23 @@ std::shared_ptr<DrmDisplayPipeline> CreateVirtualWritebackPipeline(
                             : nullptr;
 }
 
+HwcLayer* StageTestLayer(HwcDisplay& display, ILayerId id, uint32_t z_order,
+                         CompositionType comp_type,
+                         std::shared_ptr<FakeFbIdHandle> fb) {
+  if (!display.CreateLayer(id)) {
+    return nullptr;
+  }
+  HwcLayer* layer = display.get_layer(id);
+  if (layer == nullptr) {
+    return nullptr;
+  }
+  auto props = CreateFullScreenFhdLayerProperties(std::move(fb));
+  props.composition_type = comp_type;
+  props.z_order = z_order;
+  layer->SetLayerProperties(props);
+  return layer;
+}
+
 }  // namespace
 
 TEST_F(HwcDisplayTest,
@@ -5910,6 +5927,197 @@ TEST_F(HwcDisplayTest, DisplayDecorationCapabilitiesAndLayerComposition) {
                                                      release_fences));
 }
 
-// NOLINTEND(bugprone-unchecked-optional-access)
+class FakeHolePunchDisplayCapabilities : public BackendDisplayCapabilities {
+ public:
+  explicit FakeHolePunchDisplayCapabilities(bool skip_reordering)
+      : skip_reordering_(skip_reordering) {
+  }
 
+  bool SkipHolePunchLayerReordering() const override {
+    return skip_reordering_;
+  }
+
+ private:
+  bool skip_reordering_;
+};
+
+TEST_F(
+    HwcDisplayTest,
+    CreateLayerToPlaneJoiningPlanPreservesRelativeZOrderOfMultipleHolePunches) {
+  fake_device->AddPipelineResourcesWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+
+  constexpr uint32_t kHolePunchOverlayPlaneId1 = 994;
+  constexpr uint32_t kHolePunchOverlayPlaneId2 = 995;
+
+  fake_device->AddPlane(
+      std::make_unique<FakeDrmPlane>(*fake_device, DRM_PLANE_TYPE_OVERLAY,
+                                     /*is_valid=*/true,
+                                     kHolePunchOverlayPlaneId1));
+  fake_device->AddPlane(
+      std::make_unique<FakeDrmPlane>(*fake_device, DRM_PLANE_TYPE_OVERLAY,
+                                     /*is_valid=*/true,
+                                     kHolePunchOverlayPlaneId2));
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(
+          *fake_device->GetConnectors().back());
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+
+  constexpr uint32_t kHolePunchClientFbId = 600;
+  constexpr uint32_t kHolePunchLayerFbId1 = 603;
+  constexpr uint32_t kHolePunchLayerFbId2 = 604;
+  const auto client_fb = std::make_shared<FakeFbIdHandle>(kHolePunchClientFbId);
+  const auto lower_hole_punch_fb = std::make_shared<FakeFbIdHandle>(
+      kHolePunchLayerFbId1);
+  const auto upper_hole_punch_fb = std::make_shared<FakeFbIdHandle>(
+      kHolePunchLayerFbId2);
+
+  display.GetClientLayer().SetLayerProperties(
+      CreateFullScreenFhdLayerProperties(client_fb));
+
+  // Assign the higher z-order to a smaller ILayerId and list punch_out_layers
+  // in reverse z-order to verify ordering uses each layer's z-order rather than
+  // map iteration or vector order.
+  constexpr ILayerId kBottomClientId = 1;
+  constexpr ILayerId kUpperHolePunchId = 2;
+  constexpr ILayerId kMiddleClientId = 3;
+  constexpr ILayerId kLowerHolePunchId = 4;
+  constexpr ILayerId kTopClientId = 5;
+  constexpr uint32_t kZOrder0 = 0;
+  constexpr uint32_t kZOrder1 = 1;
+  constexpr uint32_t kZOrder2 = 2;
+  constexpr uint32_t kZOrder3 = 3;
+  constexpr uint32_t kZOrder4 = 4;
+
+  HwcLayer* bottom_client = StageTestLayer(display, kBottomClientId, kZOrder0,
+                                           CompositionType::kClient, client_fb);
+  HwcLayer* upper_hole_punch = StageTestLayer(display, kUpperHolePunchId,
+                                              kZOrder3,
+                                              CompositionType::kDevice,
+                                              upper_hole_punch_fb);
+  HwcLayer* middle_client = StageTestLayer(display, kMiddleClientId, kZOrder2,
+                                           CompositionType::kClient, client_fb);
+  HwcLayer* lower_hole_punch = StageTestLayer(display, kLowerHolePunchId,
+                                              kZOrder1,
+                                              CompositionType::kDevice,
+                                              lower_hole_punch_fb);
+  HwcLayer* top_client = StageTestLayer(display, kTopClientId, kZOrder4,
+                                        CompositionType::kClient, client_fb);
+  ASSERT_NE(bottom_client, nullptr);
+  ASSERT_NE(upper_hole_punch, nullptr);
+  ASSERT_NE(middle_client, nullptr);
+  ASSERT_NE(lower_hole_punch, nullptr);
+  ASSERT_NE(top_client, nullptr);
+
+  CompositionPlanner::ValidatedComposition comp{};
+  comp.composition_types = {
+      {bottom_client, CompositionType::kClient},
+      {lower_hole_punch, CompositionType::kDevice},
+      {middle_client, CompositionType::kClient},
+      {upper_hole_punch, CompositionType::kDevice},
+      {top_client, CompositionType::kClient},
+  };
+  comp.punch_out_layers = {upper_hole_punch, lower_hole_punch};
+
+  ASSERT_TRUE(display.TestComposition(comp).success);
+  ASSERT_NE(comp.composition_plan, nullptr);
+
+  constexpr size_t kExpectedPlanSize = 3U;
+  ASSERT_EQ(comp.composition_plan->plan.size(), kExpectedPlanSize);
+  EXPECT_EQ(comp.composition_plan->plan[0].layer.fb, lower_hole_punch_fb);
+  EXPECT_EQ(comp.composition_plan->plan[0].z_pos, 0);
+  EXPECT_EQ(comp.composition_plan->plan[1].layer.fb, upper_hole_punch_fb);
+  EXPECT_EQ(comp.composition_plan->plan[1].z_pos, 1);
+  EXPECT_EQ(comp.composition_plan->plan[2].layer.fb, client_fb);
+  EXPECT_EQ(comp.composition_plan->plan[2].z_pos, 2);
+}
+
+TEST_F(HwcDisplayTest,
+       CreateLayerToPlaneJoiningPlanSkipsHolePunchReorderingWhenCapabilitySet) {
+  fake_device->AddPipelineResourcesWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+
+  constexpr uint32_t kHolePunchOverlayPlaneId1 = 994;
+  fake_device->AddPlane(
+      std::make_unique<FakeDrmPlane>(*fake_device, DRM_PLANE_TYPE_OVERLAY,
+                                     /*is_valid=*/true,
+                                     kHolePunchOverlayPlaneId1));
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(
+          *fake_device->GetConnectors().back());
+  ASSERT_NE(pipeline, nullptr);
+  pipeline->capabilities = std::make_unique<FakeHolePunchDisplayCapabilities>(
+      /*skip_reordering=*/true);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+
+  constexpr uint32_t kHolePunchClientFbId = 600;
+  constexpr uint32_t kHolePunchLayerFbId1 = 603;
+  const auto client_fb = std::make_shared<FakeFbIdHandle>(kHolePunchClientFbId);
+  const auto hole_punch_fb = std::make_shared<FakeFbIdHandle>(
+      kHolePunchLayerFbId1);
+
+  display.GetClientLayer().SetLayerProperties(
+      CreateFullScreenFhdLayerProperties(client_fb));
+
+  constexpr ILayerId kBottomClientId = 1;
+  constexpr ILayerId kHolePunchId = 2;
+  constexpr ILayerId kTopClientId = 3;
+  constexpr uint32_t kZOrder0 = 0;
+  constexpr uint32_t kZOrder1 = 1;
+  constexpr uint32_t kZOrder2 = 2;
+
+  HwcLayer* bottom_client = StageTestLayer(display, kBottomClientId, kZOrder0,
+                                           CompositionType::kClient, client_fb);
+  HwcLayer* hole_punch = StageTestLayer(display, kHolePunchId, kZOrder1,
+                                        CompositionType::kDevice,
+                                        hole_punch_fb);
+  HwcLayer* top_client = StageTestLayer(display, kTopClientId, kZOrder2,
+                                        CompositionType::kClient, client_fb);
+  ASSERT_NE(bottom_client, nullptr);
+  ASSERT_NE(hole_punch, nullptr);
+  ASSERT_NE(top_client, nullptr);
+
+  CompositionPlanner::ValidatedComposition comp{};
+  comp.composition_types = {
+      {bottom_client, CompositionType::kClient},
+      {hole_punch, CompositionType::kDevice},
+      {top_client, CompositionType::kClient},
+  };
+  comp.punch_out_layers = {hole_punch};
+
+  ASSERT_TRUE(display.TestComposition(comp).success);
+  ASSERT_NE(comp.composition_plan, nullptr);
+
+  constexpr size_t kExpectedPlanSize = 2U;
+  ASSERT_EQ(comp.composition_plan->plan.size(), kExpectedPlanSize);
+  EXPECT_EQ(comp.composition_plan->plan[0].layer.fb, client_fb);
+  EXPECT_EQ(comp.composition_plan->plan[0].z_pos, 0);
+  EXPECT_EQ(comp.composition_plan->plan[1].layer.fb, hole_punch_fb);
+  EXPECT_EQ(comp.composition_plan->plan[1].z_pos, 1);
+
+  // When SkipHolePunchLayerReordering() is false, the same composition reorders
+  // the hole-punched layer below client_layer_.
+  pipeline->capabilities = std::make_unique<FakeHolePunchDisplayCapabilities>(
+      /*skip_reordering=*/false);
+  comp.composition_plan.reset();
+
+  ASSERT_TRUE(display.TestComposition(comp).success);
+  ASSERT_NE(comp.composition_plan, nullptr);
+  ASSERT_EQ(comp.composition_plan->plan.size(), kExpectedPlanSize);
+  EXPECT_EQ(comp.composition_plan->plan[0].layer.fb, hole_punch_fb);
+  EXPECT_EQ(comp.composition_plan->plan[0].z_pos, 0);
+  EXPECT_EQ(comp.composition_plan->plan[1].layer.fb, client_fb);
+  EXPECT_EQ(comp.composition_plan->plan[1].z_pos, 1);
+}
+
+// NOLINTEND(bugprone-unchecked-optional-access)
 }  // namespace android::drm_hwcomposer

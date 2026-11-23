@@ -2093,10 +2093,13 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
     }
   }
 
-  a_args.composition = composition.composition_plan
-                           ? composition.composition_plan
-                           : CreateLayerToPlaneJoiningPlan(
-                                 composition.composition_types);
+  a_args
+      .composition = composition.composition_plan
+                         ? composition.composition_plan
+                         : CreateLayerToPlaneJoiningPlan(composition
+                                                             .composition_types,
+                                                         composition
+                                                             .punch_out_layers);
   if (!a_args.composition) {
     return std::nullopt;
   }
@@ -2119,19 +2122,33 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
 
 std::unique_ptr<LayerToPlaneJoiningPlan>
 HwcDisplay::CreateLayerToPlaneJoiningPlan(
-    const CompositionPlanner::CompositionTypeMap &composition_types) const {
+    const CompositionPlanner::CompositionTypeMap &composition_types,
+    const std::vector<const HwcLayer *> &punch_out_layers) const {
   std::optional<uint32_t> client_z_order;
   std::map<uint32_t, const HwcLayer *> z_map;
+  std::map<uint32_t, const HwcLayer *> hole_punch_z_map;
   std::optional<LayerData> cursor_layer = std::nullopt;
+
+  const bool skipHolePunchReordering = pipeline_ && pipeline_->capabilities &&
+                                       pipeline_->capabilities
+                                           ->SkipHolePunchLayerReordering();
   for (const auto &[_, layer] : layers_) {
     auto it = composition_types.find(&layer);
     CompositionType type = it != composition_types.end()
                                ? it->second
                                : CompositionType::kInvalid;
     switch (type) {
-      case CompositionType::kDevice:
-        z_map.emplace(layer.GetZOrder(), &layer);
+      case CompositionType::kDevice: {
+        const bool is_holepunched = std::find(punch_out_layers.begin(),
+                                              punch_out_layers.end(),
+                                              &layer) != punch_out_layers.end();
+        if (skipHolePunchReordering || !is_holepunched) {
+          z_map.emplace(layer.GetZOrder(), &layer);
+        } else {
+          hole_punch_z_map.emplace(layer.GetZOrder(), &layer);
+        }
         break;
+      }
       case CompositionType::kCursor:
         if (!cursor_layer.has_value()) {
           cursor_layer = layer.GetLayerData();
@@ -2181,15 +2198,31 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
     }
   }
 
-  ALOGW_IF(z_map.empty() && !cursor_layer.has_value(), "Empty composition");
+  ALOGW_IF(z_map.empty() && hole_punch_z_map.empty() &&
+               !cursor_layer.has_value(),
+           "Empty composition");
 
   std::vector<LayerData> composition_layers;
 
   // now that they're ordered by z, add them to the composition
-  for (const auto &[_, layer] : z_map) {
+  for (const auto &[z, layer] : z_map) {
     if (!layer->IsLayerUsableAsDevice()) {
       return nullptr;
     }
+
+    // Place the hole punch layers right under the client target while
+    // preserving their relative z-orders.
+    if (client_z_order.has_value() && z == *client_z_order) {
+      for (const auto &[_, hole_punch_layer] : hole_punch_z_map) {
+        if (!hole_punch_layer->IsLayerUsableAsDevice()) {
+          return nullptr;
+        }
+
+        composition_layers.emplace_back(hole_punch_layer->GetLayerData());
+      }
+      hole_punch_z_map.clear();
+    }
+
     composition_layers.emplace_back(layer->GetLayerData());
   }
   auto composition = LayerToPlaneJoiningPlan::
