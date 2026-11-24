@@ -217,9 +217,13 @@ bool ValidateAgainstSfTypes(const std::vector<LayerMapping>& layers) {
 }  // namespace
 
 GenericLayerMapperCompositionPlanner::GenericLayerMapperCompositionPlanner(
-    LayerMapper::MappingValidator backend_validator)
+    LayerMapper::MappingValidator backend_validator,
+    bool enable_client_target_hole_punch)
     : cursor_mapper_(CompositionType::kCursor),
-      backend_validator_(std::move(backend_validator)) {
+      backend_validator_(std::move(backend_validator)),
+      enable_client_target_hole_punch_(
+          enable_client_target_hole_punch ||
+          Properties::EnableClearClientTargetHolePunching()) {
 }
 
 CompositionPlanner::ValidationResult
@@ -292,7 +296,7 @@ GenericLayerMapperCompositionPlanner::ValidateDisplay(
                                       validated_composition);
   }
 
-  {
+  if (enable_client_target_hole_punch_) {
     auto new_layers = hole_punch_mapper_.AssignLayers(layers, validator);
     commit_status = TestLayerMappings(std::move(new_layers), display, layers,
                                       validated_composition);

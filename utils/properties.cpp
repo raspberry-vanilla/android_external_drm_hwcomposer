@@ -393,4 +393,9 @@ auto Properties::DelayedEdidRecoveryMs() -> int {
                             kDefaultRecoveryDelayMs);
 }
 
+auto Properties::EnableClearClientTargetHolePunching() -> bool {
+  return (property_get_bool("vendor.hwc.drm.clear_client_target_hole_punching",
+                            /*default off*/ 0) != 0);
+}
+
 }  // namespace android::drm_hwcomposer

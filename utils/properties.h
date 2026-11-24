@@ -59,6 +59,7 @@ class Properties {
   static auto UseLogGammaLut() -> bool;
   static auto IsEmulator() -> bool;
   static auto SupportsMultiDisplayModeset() -> bool;
+  static auto EnableClearClientTargetHolePunching() -> bool;
 
   /**
    * Minimum display brightness floor in the range [0.0, 1.0].

@@ -81,7 +81,9 @@ const std::shared_ptr<const HalColorTransformMatrix>
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      SingleLayerShouldDeviceComposite) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -126,7 +128,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      FlatteningForcesClientComposition) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -164,7 +168,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      DifferentColorspacesForcesClientComposition) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -219,7 +225,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      DifferentColorspacesSupportedWithColorPipeline) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -276,7 +284,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      SameGamutColorspacesDoNotFlattenWithoutColorPipeline) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer
@@ -359,7 +369,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      CtmByGpuForcesClientComposition) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
 
   MockCompositorDisplay mock_display;
 
@@ -395,7 +407,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      GpuScalingRequiredForcesClientcomposition) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer scaled_underlay_candidate(&mock_display);
@@ -457,7 +471,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, SingleLayerAndCursor) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -514,7 +530,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, SingleLayerAndCursor) {
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      SingleLayerAndCursorNonIdentityCTMFallback) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -578,7 +596,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
                                "true");
   ASSERT_TRUE(Properties::BugfixCursorCtmOffset());
 
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -641,7 +661,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      SingleLayerAndCursorInvalidCursorLayerFallback) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -699,7 +721,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      SingleLayerAndCursorTestFailFallback) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -767,7 +791,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      SingleLayerAndCursorTestFailAll) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -830,7 +856,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, LayerCachingDeviceOcclusion) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   // Task bar and window are cached (alpha of 0.0F).
@@ -922,7 +950,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, LayerCachingDeviceOcclusion) {
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      NoDeviceOcclusionForCachedClientLayer) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   // Task bar and window are cached, but are marked as client composited, which
@@ -1013,7 +1043,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, Underlay) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
@@ -1092,7 +1124,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, Underlay) {
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, AttemptUnderlayButIneligible) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
@@ -1172,7 +1206,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, AttemptUnderlayButIneligible) {
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, UnderlayAndLayerCached) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   // Task bar and window are cached.
@@ -1270,7 +1306,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, UnderlayAndLayerCached) {
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, HotspotUnderlayAndLayerCached) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   // Task bar and window are cached.
@@ -1370,7 +1408,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, HotspotUnderlayAndLayerCached) {
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      LeftoverLayerWithCachedLayersShouldDeviceComposite) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   // Status bar, task bar and window are cached (alpha of 0.0F).
@@ -1463,7 +1503,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      LeftoverLayerJustEnoughPlanes) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
@@ -1534,7 +1576,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, ShortCircuited) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
@@ -1604,7 +1648,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, ShortCircuited) {
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, EmptyLayersDoesNotCrash) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   EXPECT_CALL(mock_display, GetOrderLayersByZPos())
@@ -1630,7 +1676,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, EmptyLayersDoesNotCrash) {
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      EmptyLayersTestFailFallsBackCleanly) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   EXPECT_CALL(mock_display, GetOrderLayersByZPos())
@@ -1688,7 +1736,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 }
 
 TEST(GenericLayerMapperCompositionPlannerTest, HolePunchSandwichedUnderlay) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer
@@ -1779,7 +1829,9 @@ TEST(GenericLayerMapperCompositionPlannerTest, HolePunchSandwichedUnderlay) {
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      UnderlayTakesPrecedenceOverHolePunch) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   // Natural underlay at the bottom is smaller and inactive, so it has a lower
@@ -1872,7 +1924,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      HolePunchCoexistsWithHotspotUnderlayAndLayerCaching) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer underlayed_hotspot = CompositorTestUtils::
@@ -1975,7 +2029,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      HolePunchCandidateAboveClientLayersNotPunchedOut) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   HwcLayer
@@ -2071,7 +2127,9 @@ TEST(GenericLayerMapperCompositionPlannerTest,
 
 TEST(GenericLayerMapperCompositionPlannerTest,
      HolePunchRevertedWhenLeftoverMapperEliminatesClientComposition) {
-  GenericLayerMapperCompositionPlanner planner;
+  GenericLayerMapperCompositionPlanner
+      planner(/*backend_validator*/ nullptr,
+              /*enable_client_target_hole_punch*/ true);
   MockCompositorDisplay mock_display;
 
   // |opaque_bottom| is promoted by HolePunchUnderlayMapper while

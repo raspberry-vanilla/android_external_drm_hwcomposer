@@ -39,7 +39,8 @@ class HwcLayer;
 class GenericLayerMapperCompositionPlanner : public CompositionPlanner {
  public:
   explicit GenericLayerMapperCompositionPlanner(
-      LayerMapper::MappingValidator backend_validator = nullptr);
+      LayerMapper::MappingValidator backend_validator = nullptr,
+      bool enable_client_target_hole_punch = false);
   ~GenericLayerMapperCompositionPlanner() override = default;
 
   ValidationResult ValidateDisplay(const ICompositorDisplay* display) override;
@@ -66,6 +67,8 @@ class GenericLayerMapperCompositionPlanner : public CompositionPlanner {
   UnderlayMapper underlay_mapper_;
   HolePunchUnderlayMapper hole_punch_mapper_;
   LayerMapper::MappingValidator backend_validator_;
+
+  const bool enable_client_target_hole_punch_;
 };
 
 }  // namespace android::drm_hwcomposer
