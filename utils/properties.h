@@ -117,6 +117,17 @@ class Properties {
    */
   static auto BootAnimationCompleted() -> bool;
 
+  /**
+   * Determines whether to override HDR system output to the SMPTE-170M
+   * transfer function while a boot animation is active, via the
+   * vendor.hwc.bootanim.use_smpte170m system property. Applies to both
+   * standard (standalone) and early boot animations. No-op when HDR is
+   * not enabled on the display.
+   *
+   * Default: true
+   */
+  static auto BootAnimationUsesSmpte170M() -> bool;
+
   static auto IgnoreDrmMasterFailure() -> bool;
   static auto DelayedEdidRecoveryMs() -> int;
 };

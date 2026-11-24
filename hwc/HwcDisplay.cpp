@@ -343,7 +343,8 @@ void HwcDisplay::SetOutputType(OutputType hdr_output_type) {
       }
 
       // TODO(b/553171429): Clean up sentinel once early boot animation is active.
-      if (GetBootAnimationState() == BootAnimationState::kActive) {
+      if (GetBootAnimationState() == BootAnimationState::kActive &&
+          Properties::BootAnimationUsesSmpte170M()) {
         hdr_headroom_ = {};
         SetHdrOutputMetadata(kBt2020Gamut, TransferFunction::kSmpte170M);
         min_bpc_ = 8;
@@ -551,7 +552,7 @@ auto HwcDisplay::ValidateStagedComposition() -> ValidateResult {
 
   if (GetBootAnimationState() == BootAnimationState::kCleanup) {
     SetBootAnimationState(BootAnimationState::kInactive);
-    if (has_hdr_support_) {
+    if (has_hdr_support_ && Properties::BootAnimationUsesSmpte170M()) {
       SetOutputType(OutputType::kSystem);
     }
   }

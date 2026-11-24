@@ -225,6 +225,11 @@ HwcLayer::LayerProperties CreateFullScreenFhdLayerProperties(
   return props;
 }
 
+uint8_t GetHdrMetadataEotf(const hdr_output_metadata& metadata) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access)
+  return metadata.hdmi_metadata_type1.eotf;
+}
+
 void StageSingleDeviceLayer(HwcDisplay& display, ILayerId layer_id = 1) {
   ASSERT_TRUE(display.CreateLayer(layer_id));
   HwcLayer* layer = display.get_layer(layer_id);
@@ -1782,6 +1787,151 @@ TEST_F(HwcDisplayTest,
   (void)display->ValidateStagedComposition();
   EXPECT_EQ(display->GetBootAnimationState(),
             HwcDisplay::BootAnimationState::kInactive);
+}
+
+TEST_F(HwcDisplayTest,
+       BootAnimationUsesSmpte170MDefaultOverridesOutputAndRestoresOnCleanup) {
+  constexpr uint8_t kHdmiEotfSmpte170M = 1;
+  constexpr uint8_t kHdmiEotfSmpte2084Pq = 2;
+  constexpr ILayerId kBootAnimLayerId = 1;
+  constexpr ILayerId kClientFrameLayerId = 2;
+
+  ScopedTestProperty unset_smpte("vendor.hwc.bootanim.use_smpte170m", nullptr);
+  EXPECT_TRUE(Properties::BootAnimationUsesSmpte170M());
+
+  ScopedTestProperty enable_cp("vendor.hwc.drm.enable_color_pipeline", "1");
+  ScopedTestProperty persistent_hdr("vendor.hwc.drm.persistent_hdr", "1");
+  ScopedTestProperty force_cm("vendor.hwc.drm.force_color_mode", "9");
+  ScopedTestProperty early_enable("vendor.hwc.drm.bootanim.enable", "0");
+  ScopedTestProperty bootanim_exit("service.bootanim.exit", "0");
+  ReloadProperties();
+
+  const auto resources = fake_device->AddPipelineResourcesTyped(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(resources.connector, nullptr);
+  resources.connector->SetColorspacePropertySupported(true);
+  resources.connector->SetHdrOutputMetadataPropertySupported(true);
+  ASSERT_NE(resources.crtc, nullptr);
+  resources.crtc->SetCtmPropertySupported(true);
+  resources.crtc->SetGammaLutPropertiesSupported(true);
+  ASSERT_NE(resources.primary_plane, nullptr);
+  resources.primary_plane->SetHasColorPipeline(true);
+
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(*resources.connector);
+  ASSERT_NE(pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->ClearHistory();
+
+  HwcDisplay* display = CreatePrimaryDisplay();
+  ASSERT_TRUE(display->SetPipeline(pipeline));
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kActive);
+
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& init_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(init_args.transfer_func, TransferFunction::kSmpte170M);
+  ASSERT_NE(init_args.hdr_metadata, nullptr);
+  EXPECT_EQ(GetHdrMetadataEotf(*init_args.hdr_metadata), kHdmiEotfSmpte170M);
+  EXPECT_FLOAT_EQ(init_args.hdr_headroom.value_or(-1.0F), 0.0F);
+  const auto initial_metadata = init_args.hdr_metadata;
+
+  ASSERT_TRUE(display->CreateLayer(kBootAnimLayerId));
+  EXPECT_TRUE(display->DestroyLayer(kBootAnimLayerId));
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kCleanup);
+
+  StageSingleDeviceLayer(*display, kClientFrameLayerId);
+  sink->ClearHistory();
+  ValidateAcceptAndPresent(*display);
+
+  EXPECT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kInactive);
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& post_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(post_args.transfer_func, TransferFunction::kPq);
+  ASSERT_NE(post_args.hdr_metadata, nullptr);
+  EXPECT_NE(post_args.hdr_metadata, initial_metadata);
+  EXPECT_EQ(GetHdrMetadataEotf(*post_args.hdr_metadata), kHdmiEotfSmpte2084Pq);
+  EXPECT_GT(post_args.hdr_headroom.value_or(0.0F), 0.0F);
+}
+
+TEST_F(HwcDisplayTest,
+       BootAnimationUsesSmpte170MDisabledKeepsPqOutputAcrossCleanup) {
+  constexpr uint8_t kHdmiEotfSmpte2084Pq = 2;
+  constexpr ILayerId kClientFrameLayerId = 1;
+
+  TemporaryFile tf;
+  WriteValidRawAnimationFile(tf.fd);
+
+  ScopedTestProperty disable_smpte("vendor.hwc.bootanim.use_smpte170m",
+                                   "false");
+  EXPECT_FALSE(Properties::BootAnimationUsesSmpte170M());
+
+  ScopedTestProperty enable_cp("vendor.hwc.drm.enable_color_pipeline", "1");
+  ScopedTestProperty persistent_hdr("vendor.hwc.drm.persistent_hdr", "1");
+  ScopedTestProperty force_cm("vendor.hwc.drm.force_color_mode", "9");
+  ScopedTestProperty early_enable("vendor.hwc.drm.bootanim.enable", "1");
+  ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+  ReloadProperties();
+
+  const auto resources = fake_device->AddPipelineResourcesTyped(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(resources.connector, nullptr);
+  resources.connector->SetColorspacePropertySupported(true);
+  resources.connector->SetHdrOutputMetadataPropertySupported(true);
+  ASSERT_NE(resources.crtc, nullptr);
+  resources.crtc->SetCtmPropertySupported(true);
+  resources.crtc->SetGammaLutPropertiesSupported(true);
+  ASSERT_NE(resources.primary_plane, nullptr);
+  resources.primary_plane->SetHasColorPipeline(true);
+
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(*resources.connector);
+  ASSERT_NE(pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->ClearHistory();
+
+  HwcDisplay* display = CreatePrimaryDisplay();
+  ASSERT_TRUE(display->SetPipeline(pipeline));
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kActive);
+
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& init_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(init_args.transfer_func, TransferFunction::kPq);
+  ASSERT_NE(init_args.hdr_metadata, nullptr);
+  EXPECT_EQ(GetHdrMetadataEotf(*init_args.hdr_metadata), kHdmiEotfSmpte2084Pq);
+  EXPECT_GT(init_args.hdr_headroom.value_or(0.0F), 0.0F);
+  const auto initial_metadata = init_args.hdr_metadata;
+
+  hwc.StopEarlyBootAnimation();
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kCleanup);
+
+  StageSingleDeviceLayer(*display, kClientFrameLayerId);
+  sink->ClearHistory();
+  ValidateAcceptAndPresent(*display);
+
+  EXPECT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kInactive);
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& post_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(post_args.transfer_func, TransferFunction::kPq);
+  EXPECT_EQ(post_args.hdr_metadata, initial_metadata);
+  EXPECT_GT(post_args.hdr_headroom.value_or(0.0F), 0.0F);
+  EXPECT_FALSE(post_args.display_mode.has_value());
 }
 
 TEST_F(HwcDisplayTest, EarlyBootAnimationInitFailureLeavesStateInactive) {
