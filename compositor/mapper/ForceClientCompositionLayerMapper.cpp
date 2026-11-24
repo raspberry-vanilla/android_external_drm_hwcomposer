@@ -25,8 +25,9 @@ std::vector<LayerMapping> ForceClientCompositionLayerMapper::AssignLayers(
     const std::vector<LayerMapping>& layers,
     const MappingValidator& /*validator*/) const {
   std::vector<LayerMapping> new_layers = layers;
-  for (auto& layer : new_layers) {
-    layer.composition_type = CompositionType::kClient;
+  for (auto& [_, composition_type, is_hole_punch] : new_layers) {
+    composition_type = CompositionType::kClient;
+    is_hole_punch = false;
   }
 
   return new_layers;
