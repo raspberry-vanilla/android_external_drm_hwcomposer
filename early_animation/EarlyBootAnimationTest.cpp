@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -40,10 +41,13 @@
 #include <xf86drmMode.h>
 
 #include "compositor/DisplayInfo.h"
+#include "compositor/LayerData.h"
 #include "drm/DrmHwc.h"
 #include "drm/DrmMode.h"
+#include "drm/DrmTestUtils.h"
 #include "hwc/HwcDisplay.h"
 #include "hwc/HwcDisplayConfigs.h"
+#include "hwc/HwcLayer.h"
 #include "utils/TestUtils.h"
 #include "utils/properties.h"
 
@@ -89,6 +93,7 @@ class EarlyBootAnimationTest : public ::testing::Test {
   void TearDown() override {
     anim_.reset();
     test_display_.reset();
+    fake_device_.reset();
   }
 
   HwcDisplay* CreatePrimaryDisplay() {
@@ -96,6 +101,27 @@ class EarlyBootAnimationTest : public ::testing::Test {
     test_display_ = std::make_unique<HwcDisplay>(kPrimaryDisplay,
                                                  /*is_virtual=*/false,
                                                  &stub_hwc_);
+    return test_display_.get();
+  }
+
+  HwcDisplay* CreatePrimaryDisplayWithPipeline(uint16_t width, uint16_t height,
+                                               uint32_t vrefresh) {
+    anim_.reset();
+    test_display_.reset();
+    fake_device_ = std::make_unique<FakeDrmDevice>(&stub_hwc_.GetResMan());
+    fake_device_->AddPipelineResourcesWithModes({CreateFakeDrmMode(width,
+                                                                   height,
+                                                                   vrefresh)},
+                                                /*is_external=*/false);
+    auto pipeline = fake_device_->GetBackend().CreatePipeline(
+        *fake_device_->GetConnectors().back());
+    if (pipeline == nullptr) {
+      return nullptr;
+    }
+    test_display_ = std::make_unique<HwcDisplay>(kPrimaryDisplay,
+                                                 /*is_virtual=*/false,
+                                                 &stub_hwc_);
+    test_display_->SetPipeline(std::move(pipeline));
     return test_display_.get();
   }
 
@@ -229,10 +255,24 @@ class EarlyBootAnimationTest : public ::testing::Test {
     return EarlyBootAnimation::SelectBestConfig(current, configs, anim_fps);
   }
 
+  bool TriggerAllocateBuffers(uint32_t format,
+                              const HwcDisplayConfig* current_config) {
+    return anim_->AllocateBuffers(format, current_config);
+  }
+
+  void TriggerFreeBuffers() {
+    anim_->FreeBuffers();
+  }
+
+  const HwcLayer* GetBufferLayer(size_t idx) const {
+    return anim_->buffers_.at(idx).hwc_layer.get();
+  }
+
  private:
   ScopedTestProperty reset_bootanim_completed_{"vendor.hwc.bootanim.completed",
                                                ""};
   StubDrmHwc stub_hwc_;
+  std::unique_ptr<FakeDrmDevice> fake_device_;
   std::unique_ptr<HwcDisplay> test_display_;
   std::unique_ptr<EarlyBootAnimation> anim_;
 };
@@ -307,6 +347,56 @@ TEST_F(EarlyBootAnimationTest, ReadHeaderLz4fWithoutLz4SupportFails) {
   EXPECT_FALSE(ReadHeader(fd.get()));
 }
 #endif
+
+TEST_F(EarlyBootAnimationTest,
+       AllocateBuffersUsesSdrColorspaceAndTransferFor8And10Bpc) {
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(16, 16, 60);
+  ASSERT_NE(display, nullptr);
+  ASSERT_NE(display->GetCurrentConfig(), nullptr);
+
+  const std::vector<uint32_t> formats = {
+      DRM_FORMAT_ARGB8888,
+      DRM_FORMAT_ARGB2101010,
+  };
+  const std::vector<const char*> magics = {
+      "RAWF",
+#if HAS_LZ4
+      "LZ4F",
+#endif
+  };
+
+  for (uint32_t format : formats) {
+    for (const char* magic : magics) {
+      RecreateAnim(display);
+      AnimationHeader h{};
+      std::memcpy(h.magic.data(), magic, 4);
+      h.width = 8;
+      h.height = 8;
+      h.fps = 60;
+      h.num_frames = 1;
+      h.format = format;
+
+      android::base::unique_fd fd = CreateSeekableFdWithData(&h, sizeof(h));
+      ASSERT_TRUE(fd.ok());
+      ASSERT_TRUE(ReadHeader(fd.get()));
+      ASSERT_TRUE(TriggerAllocateBuffers(GetHeader().format,
+                                         display->GetCurrentConfig()));
+
+      for (size_t i = 0; i < 2; ++i) {
+        const HwcLayer* layer = GetBufferLayer(i);
+        ASSERT_NE(layer, nullptr);
+        const LayerData& layer_data = layer->GetLayerData();
+        ASSERT_TRUE(layer_data.bi.has_value());
+        if (layer_data.bi.has_value()) {
+          EXPECT_EQ(layer_data.bi->format, format);
+        }
+        EXPECT_EQ(layer_data.colorspace, HwcColorspace::kBt709);
+        EXPECT_EQ(layer_data.transfer_func, TransferFunction::kSrgb);
+      }
+      TriggerFreeBuffers();
+    }
+  }
+}
 
 TEST_F(EarlyBootAnimationTest, ReadHeaderCorruptMagic) {
   AnimationHeader h{};

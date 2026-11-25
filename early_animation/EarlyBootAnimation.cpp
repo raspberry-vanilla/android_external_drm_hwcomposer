@@ -34,8 +34,7 @@
 #include <vector>
 
 #include <cutils/trace.h>  // IWYU pragma: keep
-#include <drm_fourcc.h>
-#include <fcntl.h>  // IWYU pragma: keep
+#include <fcntl.h>         // IWYU pragma: keep
 #include <linux/dma-buf.h>
 #if HAS_LZ4
 #include <lz4.h>
@@ -69,20 +68,6 @@ namespace android::drm_hwcomposer {
 namespace {
 
 constexpr double kNanosecondsPerSecond = 1e9;
-
-constexpr bool IsHdrFormat(uint32_t format) {
-  switch (format) {
-    case DRM_FORMAT_ARGB2101010:
-    case DRM_FORMAT_ABGR2101010:
-    case DRM_FORMAT_XBGR2101010:
-    case DRM_FORMAT_XRGB2101010:
-    case DRM_FORMAT_RGBA1010102:
-    case DRM_FORMAT_RGBX1010102:
-      return true;
-    default:
-      return false;
-  }
-}
 
 }  // namespace
 
@@ -941,11 +926,8 @@ bool EarlyBootAnimation::AllocateBuffers(
     }
     buffers_[i].fb_id_handle = fb;
 
-    bool is_hdr_format = IsHdrFormat(header_.format);
-    HwcColorspace layer_colorspace = is_hdr_format ? HwcColorspace::kBt2020
-                                                   : HwcColorspace::kBt709;
-    TransferFunction layer_tf = is_hdr_format ? TransferFunction::kPq
-                                              : TransferFunction::kSrgb;
+    // HDR is not supported by early boot animation; treat all pixel formats
+    // (including 10-bpc formats used to avoid 8-bpc gradient banding) as SDR.
     buffers_[i].hwc_layer = std::make_unique<HwcLayer>(display_);
     buffers_[i].hwc_layer->SetLayerProperties({
         .buffer = std::optional<HwcLayer::Buffer>({
@@ -954,8 +936,8 @@ bool EarlyBootAnimation::AllocateBuffers(
             .fence = {},
         }),
         .blend_mode = BufferBlendMode::kNone,
-        .colorspace = layer_colorspace,
-        .transfer_func = layer_tf,
+        .colorspace = HwcColorspace::kBt709,
+        .transfer_func = TransferFunction::kSrgb,
         .display_frame = display_frame,
         .source_crop = source_crop,
     });
