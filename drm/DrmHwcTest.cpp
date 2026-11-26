@@ -666,17 +666,21 @@ TEST_F(DrmHwcTest, EarlyBootAnimationBindStartWaitStopAndRebindLifecycle) {
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   {
-    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
     ASSERT_TRUE(get_display_result);
-    HwcDisplay& primary = get_display_result->Get();
+    const HwcDisplay& primary = get_display_result->Get();
     EXPECT_EQ(primary.GetBootAnimationState(),
               HwcDisplay::BootAnimationState::kActive);
     EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
 
     sink->ClearHistory();
-
-    hwc.StartEarlyBootAnimation();
-    hwc.WaitForCompletionAndStopEarlyBootAnimation();
+  }
+  hwc.StartEarlyBootAnimation();
+  hwc.WaitForCompletionAndStopEarlyBootAnimation();
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
 
     EXPECT_GE(sink->GetExecuteCommitCount(), 2U);
     EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
@@ -703,7 +707,13 @@ TEST_F(DrmHwcTest, EarlyBootAnimationBindStartWaitStopAndRebindLifecycle) {
               HwcDisplay::BootAnimationState::kInactive);
 
     sink->ClearHistory();
-    hwc.StartEarlyBootAnimation();
+  }
+  hwc.StartEarlyBootAnimation();
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+
     EXPECT_EQ(sink->GetExecuteCommitCount(), 0U);
     EXPECT_EQ(primary.GetBootAnimationState(),
               HwcDisplay::BootAnimationState::kInactive);
@@ -716,17 +726,24 @@ TEST_F(DrmHwcTest,
   ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
 
   hwc.FinalizeDisplayBinding();
-  auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  const HwcDisplay& primary = get_display_result->Get();
-  ASSERT_TRUE(primary.IsInHeadlessMode());
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    ASSERT_TRUE(primary.IsInHeadlessMode());
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+  }
 
   hwc.StartEarlyBootAnimation();
   EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    EXPECT_EQ(get_display_result->Get().GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+  }
 }
 
 TEST_F(DrmHwcTest,
@@ -745,12 +762,14 @@ TEST_F(DrmHwcTest,
   EXPECT_TRUE(hwc.BindDisplay(external_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  const HwcDisplay& primary = get_display_result->Get();
-  EXPECT_FALSE(primary.IsInHeadlessMode());
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    EXPECT_FALSE(primary.IsInHeadlessMode());
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+  }
   EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
@@ -758,8 +777,12 @@ TEST_F(DrmHwcTest,
 
   hwc.StartEarlyBootAnimation();
   EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    EXPECT_EQ(get_display_result->Get().GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+  }
   EXPECT_EQ(sink->GetExecuteCommitCount(), 0U);
 }
 
@@ -778,19 +801,21 @@ TEST_F(DrmHwcTest, ReinitPrimaryDisplayBeforeStartPreservesBootAnimation) {
   EXPECT_TRUE(hwc.BindDisplay(primary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  HwcDisplay& primary = get_display_result->Get();
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kActive);
-  EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kActive);
+    EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
 
-  // Re-initializing primary before StartEarlyBootAnimation() must keep
-  // boot_animation_ intact and must not mark vendor.hwc.bootanim.completed=1.
-  primary.SetPipeline(primary_pipe);
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kActive);
-  EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
+    // Re-initializing primary before StartEarlyBootAnimation() must keep
+    // boot_animation_ intact and must not mark vendor.hwc.bootanim.completed=1.
+    primary.SetPipeline(primary_pipe);
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kActive);
+    EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
+  }
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
@@ -800,8 +825,14 @@ TEST_F(DrmHwcTest, ReinitPrimaryDisplayBeforeStartPreservesBootAnimation) {
 
   EXPECT_GE(sink->GetExecuteCommitCount(), 2U);
   EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kCleanup);
+
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kCleanup);
+  }
 }
 
 TEST_F(DrmHwcTest,
@@ -826,11 +857,15 @@ TEST_F(DrmHwcTest,
   EXPECT_TRUE(hwc.BindDisplay(primary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  const HwcDisplay& primary = get_display_result->Get();
-  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
-  const ConfigId preferred_id = primary.GetCurrentConfig()->id;
+  ConfigId preferred_id = 0;
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+    preferred_id = primary.GetCurrentConfig()->id;
+  }
+  ASSERT_NE(preferred_id, 0);
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
@@ -849,13 +884,19 @@ TEST_F(DrmHwcTest,
   hwc.StartEarlyBootAnimation();
   hwc.WaitForCompletionAndStopEarlyBootAnimation();
 
-  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
-  EXPECT_EQ(primary.GetCurrentConfig()->id, preferred_id);
-  // 1 failed SetConfig commit + at least 2 presented animation frames.
-  EXPECT_GE(sink->GetExecuteCommitCount(), 3U);
-  EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kCleanup);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+
+    ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+    EXPECT_EQ(primary.GetCurrentConfig()->id, preferred_id);
+    // 1 failed SetConfig commit + at least 2 presented animation frames.
+    EXPECT_GE(sink->GetExecuteCommitCount(), 3U);
+    EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kCleanup);
+  }
 }
 
 TEST_F(DrmHwcTest,
@@ -890,21 +931,29 @@ TEST_F(DrmHwcTest,
   EXPECT_TRUE(hwc.BindDisplay(secondary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  const auto& primary = get_display_result->Get();
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kActive);
-  EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const auto& primary = get_display_result->Get();
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kActive);
+    EXPECT_FALSE(Properties::EarlyBootAnimationCompleted());
+  }
 
   sink->ClearHistory();
   hwc.StartEarlyBootAnimation();
   hwc.WaitForCompletionAndStopEarlyBootAnimation();
 
-  EXPECT_GE(sink->GetExecuteCommitCount(), 2U);
-  EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
-  EXPECT_EQ(primary.GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kCleanup);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const auto& primary = get_display_result->Get();
+
+    EXPECT_GE(sink->GetExecuteCommitCount(), 2U);
+    EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
+    EXPECT_EQ(primary.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kCleanup);
+  }
 }
 
 TEST_F(DrmHwcTest, ZeroModeExternalConnectorIsIgnoredDuringHotplug) {
@@ -1458,7 +1507,6 @@ TEST_F(DrmHwcTest,
     auto get_display_result = hwc.GetConstDisplay(1);
     ASSERT_TRUE(get_display_result);
     const HwcDisplay& ext_display = get_display_result->Get();
-
     const auto refreshed_configs = ext_display.GetDisplayConfigs();
     EXPECT_EQ(refreshed_configs.size(), 1U)
         << "NotifyDisplayLinkStatus() did not refresh HwcDisplay::configs_ "
@@ -3153,25 +3201,35 @@ TEST_F(DrmHwcTest, SetActiveConfigsBatchCommitIsBlocking) {
   ASSERT_TRUE(hwc.BindDisplay(ext_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_primary_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
-  auto get_external_display_result = hwc.GetMutableDisplay(1);
-  ASSERT_TRUE(get_primary_display_result);
-  ASSERT_TRUE(get_external_display_result);
-  const HwcDisplay& primary = get_primary_display_result->Get();
-  HwcDisplay& external = get_external_display_result->Get();
-  EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
+  ConfigId primary_config_id = 0;
+  {
+    auto get_primary_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    const HwcDisplay& primary = get_primary_display_result->Get();
+    primary_config_id = primary.GetDisplayConfigs()[1].id;
+  }
+  ASSERT_NE(primary_config_id, 0);
+
+  ConfigId external_config_id = 0;
+  {
+    auto get_external_display_result = hwc.GetMutableDisplay(1);
+    ASSERT_TRUE(get_external_display_result);
+    HwcDisplay& external = get_external_display_result->Get();
+    EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+    external_config_id = external.GetDisplayConfigs()[1].id;
+  }
+  ASSERT_NE(external_config_id, 0);
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
 
-  EXPECT_EQ(hwc.SetActiveConfigs(
-                {{.display_id = kPrimaryDisplay,
-                  .config_id = primary.GetDisplayConfigs()[1].id,
-                  .seamless = false},
-                 {.display_id = 1,
-                  .config_id = external.GetDisplayConfigs()[1].id,
-                  .seamless = false}}),
+  EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
+                                   .config_id = primary_config_id,
+                                   .seamless = false},
+                                  {.display_id = 1,
+                                   .config_id = external_config_id,
+                                   .seamless = false}}),
             HwcDisplay::ConfigError::kNone);
   ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
   ASSERT_EQ(sink->GetCommitHistory()[0].size(), 2U);
@@ -3190,15 +3248,20 @@ TEST_F(DrmHwcTest, SetActiveConfigsOnPoweredOffDisplayIssuesNoCommit) {
   ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  HwcDisplay& primary = get_display_result->Get();
-  ASSERT_EQ(primary.GetDisplayConfigs().size(), 2U);
-  const ConfigId target_config = primary.GetDisplayConfigs()[1].id;
+  ConfigId target_config = 0;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    ASSERT_EQ(primary.GetDisplayConfigs().size(), 2U);
+    target_config = primary.GetDisplayConfigs()[1].id;
 
-  EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
-            HwcDisplay::Error::kNone);
-  ASSERT_TRUE(primary.IsCommitDeferredUntilPowerOn());
+    EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
+              HwcDisplay::Error::kNone);
+    ASSERT_TRUE(primary.IsCommitDeferredUntilPowerOn());
+  }
+  ASSERT_NE(target_config, 0);
+
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
 
@@ -3207,10 +3270,15 @@ TEST_F(DrmHwcTest, SetActiveConfigsOnPoweredOffDisplayIssuesNoCommit) {
                                    .seamless = false}}),
             HwcDisplay::ConfigError::kNone);
   EXPECT_EQ(sink->GetExecuteCommitCount(), 0U);
-  EXPECT_TRUE(primary.IsCommitDeferredUntilPowerOn());
-  EXPECT_FALSE(primary_pipe->atomic_state_manager->IsActive());
-  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
-  EXPECT_EQ(primary.GetCurrentConfig()->id, target_config);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    EXPECT_TRUE(primary.IsCommitDeferredUntilPowerOn());
+    EXPECT_FALSE(primary_pipe->atomic_state_manager->IsActive());
+    ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+    EXPECT_EQ(primary.GetCurrentConfig()->id, target_config);
+  }
 }
 
 TEST_F(DrmHwcTest, SetActiveConfigsOnPoweredOffDisplaySendsNoRefresh) {
@@ -3224,14 +3292,19 @@ TEST_F(DrmHwcTest, SetActiveConfigsOnPoweredOffDisplaySendsNoRefresh) {
   ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  HwcDisplay& primary = get_display_result->Get();
-  ASSERT_EQ(primary.GetDisplayConfigs().size(), 2U);
-  const ConfigId target_config = primary.GetDisplayConfigs()[1].id;
+  ConfigId target_config = 0;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    ASSERT_EQ(primary.GetDisplayConfigs().size(), 2U);
+    target_config = primary.GetDisplayConfigs()[1].id;
 
-  EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
-            HwcDisplay::Error::kNone);
+    EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
+              HwcDisplay::Error::kNone);
+  }
+  ASSERT_NE(target_config, 0);
+
   hwc.refresh_events.clear();
 
   EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
@@ -3258,32 +3331,45 @@ TEST_F(DrmHwcTest, SetActiveConfigsMixedPowerBatchCommitsOnlyActiveDisplay) {
   ASSERT_TRUE(hwc.BindDisplay(ext_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  auto get_external_display_result = hwc.GetMutableDisplay(1);
-  ASSERT_TRUE(get_primary_display_result);
-  ASSERT_TRUE(get_external_display_result);
-  HwcDisplay& primary = get_primary_display_result->Get();
-  HwcDisplay& external = get_external_display_result->Get();
-  EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
-            HwcDisplay::Error::kNone);
-  ASSERT_TRUE(primary.IsCommitDeferredUntilPowerOn());
-  EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
+  ConfigId primary_config_id = 0;
+  {
+    auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    HwcDisplay& primary = get_primary_display_result->Get();
+    EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
+              HwcDisplay::Error::kNone);
+    ASSERT_TRUE(primary.IsCommitDeferredUntilPowerOn());
+    primary_config_id = primary.GetDisplayConfigs()[1].id;
+  }
+
+  ConfigId external_config_id = 0;
+  {
+    auto get_external_display_result = hwc.GetMutableDisplay(1);
+    ASSERT_TRUE(get_external_display_result);
+    HwcDisplay& external = get_external_display_result->Get();
+    EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+    external_config_id = external.GetDisplayConfigs()[1].id;
+  }
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
 
-  EXPECT_EQ(hwc.SetActiveConfigs(
-                {{.display_id = kPrimaryDisplay,
-                  .config_id = primary.GetDisplayConfigs()[1].id,
-                  .seamless = false},
-                 {.display_id = 1,
-                  .config_id = external.GetDisplayConfigs()[1].id,
-                  .seamless = false}}),
+  EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
+                                   .config_id = primary_config_id,
+                                   .seamless = false},
+                                  {.display_id = 1,
+                                   .config_id = external_config_id,
+                                   .seamless = false}}),
             HwcDisplay::ConfigError::kNone);
   ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
   EXPECT_EQ(sink->GetCommitHistory()[0].size(), 1U);
-  EXPECT_TRUE(primary.IsCommitDeferredUntilPowerOn());
+  {
+    auto get_primary_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    const HwcDisplay& primary = get_primary_display_result->Get();
+    EXPECT_TRUE(primary.IsCommitDeferredUntilPowerOn());
+  }
   EXPECT_FALSE(primary_pipe->atomic_state_manager->IsActive());
   EXPECT_TRUE(ext_pipe->atomic_state_manager->IsActive());
 }
@@ -3303,28 +3389,43 @@ TEST_F(DrmHwcTest, SetActiveConfigsBatchWithHeadlessDisplaySucceeds) {
   ASSERT_TRUE(hwc.BindDisplay(ext_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  auto get_external_display_result = hwc.GetMutableDisplay(1);
-  ASSERT_TRUE(get_primary_display_result);
-  ASSERT_TRUE(get_external_display_result);
-  HwcDisplay& headless_primary = get_primary_display_result->Get();
-  HwcDisplay& external = get_external_display_result->Get();
-  ASSERT_TRUE(headless_primary.SetPipeline(nullptr));
-  ASSERT_TRUE(headless_primary.IsInHeadlessMode());
-  EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
+  ConfigId headless_primary_config_id = 0;
+  {
+    auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    HwcDisplay& headless_primary = get_primary_display_result->Get();
+    ASSERT_TRUE(headless_primary.SetPipeline(nullptr));
+    ASSERT_TRUE(headless_primary.IsInHeadlessMode());
+    headless_primary_config_id = headless_primary.GetDisplayConfigs()[0].id;
+  }
+  ASSERT_NE(headless_primary_config_id, 0);
 
-  EXPECT_EQ(hwc.SetActiveConfigs(
-                {{.display_id = kPrimaryDisplay,
-                  .config_id = headless_primary.GetDisplayConfigs()[0].id,
-                  .seamless = false},
-                 {.display_id = 1,
-                  .config_id = external.GetDisplayConfigs()[1].id,
-                  .seamless = false}}),
+  ConfigId external_config_id = 0;
+  {
+    auto get_external_display_result = hwc.GetMutableDisplay(1);
+    ASSERT_TRUE(get_external_display_result);
+    HwcDisplay& external = get_external_display_result->Get();
+    EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+    external_config_id = external.GetDisplayConfigs()[1].id;
+  }
+  ASSERT_NE(external_config_id, 0);
+
+  EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
+                                   .config_id = headless_primary_config_id,
+                                   .seamless = false},
+                                  {.display_id = 1,
+                                   .config_id = external_config_id,
+                                   .seamless = false}}),
             HwcDisplay::ConfigError::kNone);
-  ASSERT_NE(external.GetCurrentConfig(), nullptr);
-  EXPECT_EQ(external.GetCurrentConfig()->id,
-            external.GetDisplayConfigs()[1].id);
+  {
+    auto get_external_display_result = hwc.GetConstDisplay(1);
+    ASSERT_TRUE(get_external_display_result);
+    const HwcDisplay& external = get_external_display_result->Get();
+    ASSERT_NE(external.GetCurrentConfig(), nullptr);
+    EXPECT_EQ(external.GetCurrentConfig()->id,
+              external.GetDisplayConfigs()[1].id);
+  }
 }
 
 TEST_F(DrmHwcTest,
@@ -3338,13 +3439,19 @@ TEST_F(DrmHwcTest,
   ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  HwcDisplay& primary = get_display_result->Get();
-  const ConfigId initial_config = primary.GetDisplayConfigs()[0].id;
-  const ConfigId second_config = primary.GetDisplayConfigs()[1].id;
-  EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
-            HwcDisplay::Error::kNone);
+  ConfigId initial_config = 0;
+  ConfigId second_config = 0;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    initial_config = primary.GetDisplayConfigs()[0].id;
+    second_config = primary.GetDisplayConfigs()[1].id;
+    EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
+              HwcDisplay::Error::kNone);
+  }
+  ASSERT_NE(initial_config, 0);
+  ASSERT_NE(second_config, 0);
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
@@ -3354,8 +3461,13 @@ TEST_F(DrmHwcTest,
                                    .seamless = true}}),
             HwcDisplay::ConfigError::kSeamlessNotAllowed);
   EXPECT_EQ(sink->GetExecuteCommitCount(), 0U);
-  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
-  EXPECT_EQ(primary.GetCurrentConfig()->id, initial_config);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+    EXPECT_EQ(primary.GetCurrentConfig()->id, initial_config);
+  }
 }
 
 TEST_F(DrmHwcTest,
@@ -3376,30 +3488,47 @@ TEST_F(DrmHwcTest,
   ASSERT_TRUE(hwc.BindDisplay(ext_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  auto get_external_display_result = hwc.GetMutableDisplay(1);
-  ASSERT_TRUE(get_primary_display_result);
-  ASSERT_TRUE(get_external_display_result);
-  HwcDisplay& primary = get_primary_display_result->Get();
-  HwcDisplay& external = get_external_display_result->Get();
-  const ConfigId initial_primary_config = primary.GetDisplayConfigs()[0].id;
-  EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
-            HwcDisplay::Error::kNone);
-  EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
+  ConfigId initial_primary_config = 0;
+  ConfigId primary_config = 0;
+  {
+    auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    HwcDisplay& primary = get_primary_display_result->Get();
+    EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOff),
+              HwcDisplay::Error::kNone);
+    initial_primary_config = primary.GetDisplayConfigs()[0].id;
+    primary_config = primary.GetDisplayConfigs()[1].id;
+  }
+  ASSERT_NE(initial_primary_config, 0);
+  ASSERT_NE(primary_config, 0);
+
+  ConfigId external_config_id = 0;
+  {
+    auto get_external_display_result = hwc.GetMutableDisplay(1);
+    ASSERT_TRUE(get_external_display_result);
+    HwcDisplay& external = get_external_display_result->Get();
+    EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+    external_config_id = external.GetDisplayConfigs()[1].id;
+  }
+  ASSERT_NE(external_config_id, 0);
 
   fake_device->GetFakeAtomicCommitSink()->SetNextExecuteStatus(
       CommitStatus::Failure(-EINVAL));
-  EXPECT_EQ(hwc.SetActiveConfigs(
-                {{.display_id = kPrimaryDisplay,
-                  .config_id = primary.GetDisplayConfigs()[1].id,
-                  .seamless = false},
-                 {.display_id = 1,
-                  .config_id = external.GetDisplayConfigs()[1].id,
-                  .seamless = false}}),
+  EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
+                                   .config_id = primary_config,
+                                   .seamless = false},
+                                  {.display_id = 1,
+                                   .config_id = external_config_id,
+                                   .seamless = false}}),
             HwcDisplay::ConfigError::kConfigFailed);
-  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
-  EXPECT_EQ(primary.GetCurrentConfig()->id, initial_primary_config);
+  {
+    auto get_primary_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    const HwcDisplay& primary = get_primary_display_result->Get();
+    ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+    EXPECT_EQ(primary.GetCurrentConfig()->id, initial_primary_config);
+  }
 }
 
 TEST_F(
@@ -3419,29 +3548,44 @@ TEST_F(
   ASSERT_TRUE(hwc.BindDisplay(ext_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  auto get_external_display_result = hwc.GetMutableDisplay(1);
-  ASSERT_TRUE(get_primary_display_result);
-  ASSERT_TRUE(get_external_display_result);
-  HwcDisplay& primary = get_primary_display_result->Get();
-  HwcDisplay& external = get_external_display_result->Get();
-  EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
-  EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
+  {
+    auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    HwcDisplay& primary = get_primary_display_result->Get();
+    EXPECT_EQ(primary.SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+  }
 
-  ASSERT_TRUE(primary.OnLinkTrainingFailed());
+  ConfigId external_config_id = 0;
+  {
+    auto get_external_display_result = hwc.GetMutableDisplay(1);
+    ASSERT_TRUE(get_external_display_result);
+    HwcDisplay& external = get_external_display_result->Get();
+    EXPECT_EQ(external.SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+    external_config_id = external.GetDisplayConfigs()[0].id;
+  }
+  ASSERT_NE(external_config_id, 0);
+
+  ConfigId primary_config_id = 0;
+  {
+    auto get_primary_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_primary_display_result);
+    HwcDisplay& primary = get_primary_display_result->Get();
+    ASSERT_TRUE(primary.OnLinkTrainingFailed());
+    primary_config_id = primary.GetDisplayConfigs()[1].id;
+  }
+  ASSERT_NE(primary_config_id, 0);
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
 
-  EXPECT_EQ(hwc.SetActiveConfigs(
-                {{.display_id = kPrimaryDisplay,
-                  .config_id = primary.GetDisplayConfigs()[1].id,
-                  .seamless = true},
-                 {.display_id = 1,
-                  .config_id = external.GetDisplayConfigs()[0].id,
-                  .seamless = false}}),
+  EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
+                                   .config_id = primary_config_id,
+                                   .seamless = true},
+                                  {.display_id = 1,
+                                   .config_id = external_config_id,
+                                   .seamless = false}}),
             HwcDisplay::ConfigError::kSeamlessNotAllowed);
   EXPECT_EQ(sink->GetExecuteCommitCount(), 0U);
 }
@@ -3457,20 +3601,29 @@ TEST_F(DrmHwcTest,
   ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  HwcDisplay& primary = get_display_result->Get();
-  ASSERT_TRUE(primary.SetPipeline(nullptr));
-  ASSERT_TRUE(primary.IsInHeadlessMode());
+  ConfigId target_config_id = 0;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    ASSERT_TRUE(primary.SetPipeline(nullptr));
+    ASSERT_TRUE(primary.IsInHeadlessMode());
+    target_config_id = primary.GetDisplayConfigs()[0].id;
+  }
+  ASSERT_NE(target_config_id, 0);
 
-  const ConfigId target_config_id = primary.GetDisplayConfigs()[0].id;
   EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
                                    .config_id = target_config_id,
                                    .seamless = false}}),
             HwcDisplay::ConfigError::kNone);
-  EXPECT_FALSE(primary.IsVsyncTimestampTrackingEnabled());
-  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
-  EXPECT_EQ(primary.GetCurrentConfig()->id, target_config_id);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    EXPECT_FALSE(primary.IsVsyncTimestampTrackingEnabled());
+    ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+    EXPECT_EQ(primary.GetCurrentConfig()->id, target_config_id);
+  }
 }
 
 TEST_F(DrmHwcTest,
@@ -3498,18 +3651,24 @@ TEST_F(DrmHwcTest,
   ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
   hwc.FinalizeDisplayBinding();
 
-  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  HwcDisplay& primary = get_display_result->Get();
-  ASSERT_EQ(primary.GetDisplayConfigs().size(), 3U);
-  const ConfigId config_120 = primary.GetDisplayConfigs()[1].id;
-  const ConfigId config_720 = primary.GetDisplayConfigs()[2].id;
+  ConfigId config_120 = 0;
+  ConfigId config_720 = 0;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    ASSERT_EQ(primary.GetDisplayConfigs().size(), 3U);
+    config_120 = primary.GetDisplayConfigs()[1].id;
+    config_720 = primary.GetDisplayConfigs()[2].id;
 
-  QueuedConfigTiming timing{};
-  ASSERT_EQ(primary.QueueConfig(config_120, /*desired_time=*/0, &timing),
-            HwcDisplay::ConfigError::kNone);
-  ASSERT_NE(primary.GetLastRequestedConfig(), nullptr);
-  ASSERT_EQ(primary.GetLastRequestedConfig()->id, config_120);
+    QueuedConfigTiming timing{};
+    ASSERT_EQ(primary.QueueConfig(config_120, /*desired_time=*/0, &timing),
+              HwcDisplay::ConfigError::kNone);
+    ASSERT_NE(primary.GetLastRequestedConfig(), nullptr);
+    ASSERT_EQ(primary.GetLastRequestedConfig()->id, config_120);
+  }
+  ASSERT_NE(config_120, 0);
+  ASSERT_NE(config_720, 0);
 
   fake_device->GetFakeAtomicCommitSink()->SetNextExecuteStatus(
       CommitStatus::Failure(-EINVAL));
@@ -3517,8 +3676,13 @@ TEST_F(DrmHwcTest,
                                    .config_id = config_720,
                                    .seamless = false}}),
             HwcDisplay::ConfigError::kConfigFailed);
-  ASSERT_NE(primary.GetLastRequestedConfig(), nullptr);
-  EXPECT_EQ(primary.GetLastRequestedConfig()->id, config_120);
+  {
+    auto get_display_result = hwc.GetConstDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    const HwcDisplay& primary = get_display_result->Get();
+    ASSERT_NE(primary.GetLastRequestedConfig(), nullptr);
+    EXPECT_EQ(primary.GetLastRequestedConfig()->id, config_120);
+  }
 }
 
 TEST_F(DrmHwcTest, ResetConnectorsAndCrtcsClearsCrtcColorProperties) {
@@ -4312,26 +4476,39 @@ TEST_F(DrmHwcTest,
   hwc.FinalizeDisplayBinding();
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
+  // Set power mode and create a layer for each display.
   {
     auto get_mst_b_result = hwc.GetMutableDisplay(1);
     ASSERT_TRUE(get_mst_b_result);
-    auto get_mst_c_result = hwc.GetMutableDisplay(2);
-    ASSERT_TRUE(get_mst_c_result);
     HwcDisplay& mst_b = get_mst_b_result->Get();
-    HwcDisplay& mst_c = get_mst_c_result->Get();
-
     ASSERT_EQ(mst_b.SetPowerMode(HwcDisplay::PowerMode::kOn),
               HwcDisplay::Error::kNone);
+    ASSERT_TRUE(mst_b.CreateLayer(1));
+  }
+  {
+    auto get_mst_c_result = hwc.GetMutableDisplay(2);
+    ASSERT_TRUE(get_mst_c_result);
+    HwcDisplay& mst_c = get_mst_c_result->Get();
     ASSERT_EQ(mst_c.SetPowerMode(HwcDisplay::PowerMode::kOn),
               HwcDisplay::Error::kNone);
-    ASSERT_TRUE(mst_b.CreateLayer(1));
     ASSERT_TRUE(mst_c.CreateLayer(1));
+  }
+  sink->ClearHistory();
 
-    sink->ClearHistory();
+  // Start HDCP on all displays.
+  {
+    auto get_mst_b_result = hwc.GetMutableDisplay(1);
+    ASSERT_TRUE(get_mst_b_result);
+    HwcDisplay& mst_b = get_mst_b_result->Get();
     ASSERT_TRUE(mst_b.StartHdcp());
-    ASSERT_TRUE(mst_c.StartHdcp());
     EXPECT_EQ(mst_b.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
+  }
+  {
+    auto get_mst_c_result = hwc.GetMutableDisplay(2);
+    ASSERT_TRUE(get_mst_c_result);
+    HwcDisplay& mst_c = get_mst_c_result->Get();
+    ASSERT_TRUE(mst_c.StartHdcp());
     EXPECT_EQ(mst_c.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
   }
@@ -4363,15 +4540,16 @@ TEST_F(DrmHwcTest,
   {
     auto get_mst_b_result = hwc.GetMutableDisplay(1);
     ASSERT_TRUE(get_mst_b_result);
-    auto get_mst_c_result = hwc.GetMutableDisplay(2);
-    ASSERT_TRUE(get_mst_c_result);
     HwcDisplay& mst_b = get_mst_b_result->Get();
-    HwcDisplay& mst_c = get_mst_c_result->Get();
-
     (void)mst_b.ValidateStagedComposition();
-    (void)mst_c.ValidateStagedComposition();
     EXPECT_EQ(mst_b.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType0);
+  }
+  {
+    auto get_mst_c_result = hwc.GetMutableDisplay(2);
+    ASSERT_TRUE(get_mst_c_result);
+    HwcDisplay& mst_c = get_mst_c_result->Get();
+    (void)mst_c.ValidateStagedComposition();
     EXPECT_EQ(mst_c.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
   }
@@ -4383,12 +4561,10 @@ TEST_F(DrmHwcTest,
   mst_a_conn->MarkDeleted();
   ASSERT_TRUE(hwc.UnbindDisplay(mst_a_pipe));
   hwc.FinalizeDisplayBinding();
-
   {
     auto get_mst_b_result = hwc.GetMutableDisplay(1);
     ASSERT_TRUE(get_mst_b_result);
     HwcDisplay& mst_b = get_mst_b_result->Get();
-
     (void)mst_b.ValidateStagedComposition();
     EXPECT_EQ(mst_b.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
@@ -4441,35 +4617,55 @@ TEST_F(DrmHwcTest, ReplaceDisplayInvalidatesHdcpType1CacheOnOldAndNewMstPorts) {
   hwc.FinalizeDisplayBinding();
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
+  // Set power mode and create a layer for each display.
   {
     auto get_mst_b_result = hwc.GetMutableDisplay(1);
     ASSERT_TRUE(get_mst_b_result);
-    auto get_mst_c_result = hwc.GetMutableDisplay(2);
-    ASSERT_TRUE(get_mst_c_result);
-    auto get_mst_d_result = hwc.GetMutableDisplay(3);
-    ASSERT_TRUE(get_mst_d_result);
     HwcDisplay& mst_b = get_mst_b_result->Get();
-    HwcDisplay& mst_c = get_mst_c_result->Get();
-    HwcDisplay& mst_d = get_mst_d_result->Get();
-
     ASSERT_EQ(mst_b.SetPowerMode(HwcDisplay::PowerMode::kOn),
               HwcDisplay::Error::kNone);
+    ASSERT_TRUE(mst_b.CreateLayer(1));
+  }
+  {
+    auto get_mst_c_result = hwc.GetMutableDisplay(2);
+    ASSERT_TRUE(get_mst_c_result);
+    HwcDisplay& mst_c = get_mst_c_result->Get();
     ASSERT_EQ(mst_c.SetPowerMode(HwcDisplay::PowerMode::kOn),
               HwcDisplay::Error::kNone);
+    ASSERT_TRUE(mst_c.CreateLayer(1));
+  }
+  {
+    auto get_mst_d_result = hwc.GetMutableDisplay(3);
+    ASSERT_TRUE(get_mst_d_result);
+    HwcDisplay& mst_d = get_mst_d_result->Get();
     ASSERT_EQ(mst_d.SetPowerMode(HwcDisplay::PowerMode::kOn),
               HwcDisplay::Error::kNone);
-    ASSERT_TRUE(mst_b.CreateLayer(1));
-    ASSERT_TRUE(mst_c.CreateLayer(1));
     ASSERT_TRUE(mst_d.CreateLayer(1));
+  }
+  sink->ClearHistory();
 
-    sink->ClearHistory();
+  // Start HDCP on all displays.
+  {
+    auto get_mst_b_result = hwc.GetMutableDisplay(1);
+    ASSERT_TRUE(get_mst_b_result);
+    HwcDisplay& mst_b = get_mst_b_result->Get();
     ASSERT_TRUE(mst_b.StartHdcp());
-    ASSERT_TRUE(mst_c.StartHdcp());
-    ASSERT_TRUE(mst_d.StartHdcp());
     EXPECT_EQ(mst_b.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
+  }
+  {
+    auto get_mst_c_result = hwc.GetMutableDisplay(2);
+    ASSERT_TRUE(get_mst_c_result);
+    HwcDisplay& mst_c = get_mst_c_result->Get();
+    ASSERT_TRUE(mst_c.StartHdcp());
     EXPECT_EQ(mst_c.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
+  }
+  {
+    auto get_mst_d_result = hwc.GetMutableDisplay(3);
+    ASSERT_TRUE(get_mst_d_result);
+    HwcDisplay& mst_d = get_mst_d_result->Get();
+    ASSERT_TRUE(mst_d.StartHdcp());
     EXPECT_EQ(mst_d.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
   }
@@ -4503,21 +4699,24 @@ TEST_F(DrmHwcTest, ReplaceDisplayInvalidatesHdcpType1CacheOnOldAndNewMstPorts) {
   {
     auto get_mst_b_result = hwc.GetMutableDisplay(1);
     ASSERT_TRUE(get_mst_b_result);
-    auto get_mst_c_result = hwc.GetMutableDisplay(2);
-    ASSERT_TRUE(get_mst_c_result);
-    auto get_mst_d_result = hwc.GetMutableDisplay(3);
-    ASSERT_TRUE(get_mst_d_result);
     HwcDisplay& mst_b = get_mst_b_result->Get();
-    HwcDisplay& mst_c = get_mst_c_result->Get();
-    HwcDisplay& mst_d = get_mst_d_result->Get();
-
     (void)mst_b.ValidateStagedComposition();
-    (void)mst_c.ValidateStagedComposition();
-    (void)mst_d.ValidateStagedComposition();
     EXPECT_EQ(mst_b.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType0);
+  }
+  {
+    auto get_mst_c_result = hwc.GetMutableDisplay(2);
+    ASSERT_TRUE(get_mst_c_result);
+    HwcDisplay& mst_c = get_mst_c_result->Get();
+    (void)mst_c.ValidateStagedComposition();
     EXPECT_EQ(mst_c.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType0);
+  }
+  {
+    auto get_mst_d_result = hwc.GetMutableDisplay(3);
+    ASSERT_TRUE(get_mst_d_result);
+    HwcDisplay& mst_d = get_mst_d_result->Get();
+    (void)mst_d.ValidateStagedComposition();
     EXPECT_EQ(mst_d.GetHdcpController()->GetPendingContentType(),
               HdcpContentType::kType1);
   }

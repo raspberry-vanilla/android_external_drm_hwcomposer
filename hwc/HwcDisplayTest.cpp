@@ -5363,25 +5363,33 @@ TEST_F(HwcDisplayTest, ResetClientStatePreservesEarlyBootAnimationBrightness) {
 
   hwc.StartEarlyBootAnimation();
   ASSERT_TRUE(hwc.IsEarlyBootAnimationActive());
-  auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
-  ASSERT_TRUE(get_display_result);
-  HwcDisplay& primary = get_display_result->Get();
-  primary.ResetClientState();
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    primary.ResetClientState();
+  }
   hwc.StopEarlyBootAnimation();
 
-  ASSERT_NE(primary.GetCurrentConfig(), nullptr);
-  auto args = primary.CreateModesetCommit(primary.GetCurrentConfig()->id);
-  if (!args.has_value()) {
-    ADD_FAILURE() << "Expected modeset commit args";
-    return;
-  }
-  EXPECT_EQ(args->brightness_nits, kExpectedBootAnimNits);
-  if (!primary.HasBacklight()) {
-    if (!args->brightness.has_value()) {
-      ADD_FAILURE() << "Expected brightness fallback without sysfs backlight";
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+
+    ASSERT_NE(primary.GetCurrentConfig(), nullptr);
+    auto args = primary.CreateModesetCommit(primary.GetCurrentConfig()->id);
+    if (!args.has_value()) {
+      ADD_FAILURE() << "Expected modeset commit args";
       return;
     }
-    EXPECT_GT(*args->brightness, 0.0F);
+    EXPECT_EQ(args->brightness_nits, kExpectedBootAnimNits);
+    if (!primary.HasBacklight()) {
+      if (!args->brightness.has_value()) {
+        ADD_FAILURE() << "Expected brightness fallback without sysfs backlight";
+        return;
+      }
+      EXPECT_GT(*args->brightness, 0.0F);
+    }
   }
 }
 
