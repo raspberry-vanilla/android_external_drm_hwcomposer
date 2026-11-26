@@ -3541,6 +3541,28 @@ TEST_F(HwcDisplayTest, NullEdidWrapperIsHandledGracefullyAcrossDisplayQueries) {
   hwc.GetResMan().DeInit();
 }
 
+TEST_F(HwcDisplayTest,
+       GetDisplayBoundsMmIgnoresAspectRatioConnectorSizeWithoutEdid) {
+  // No EDID parser, and the kernel turned a {79, 0} cm aspect-ratio header
+  // into a 790x0 mm connector size.
+  constexpr uint32_t kKernelWidthMm = 790;
+
+  auto* fake_conn = fake_device->AddPipelineResourcesWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(fake_conn, nullptr);
+  fake_conn->SetMmSize(kKernelWidthMm, 0);
+  fake_conn->SetEdidBlobData({});
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(*fake_conn);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  EXPECT_EQ(display.GetDisplayBoundsMm(), std::make_pair(0, 0));
+}
+
 #if HAS_LIBDISPLAY_INFO
 TEST_F(HwcDisplayTest,
        DeinitResetsEdidWrapperWhenSwitchingToConnectorWithoutEdid) {
@@ -3700,6 +3722,30 @@ TEST_F(
   ASSERT_TRUE(display.SetPipeline(pipeline));
   EXPECT_EQ(display.GetDisplayBoundsMm(),
             std::make_pair(static_cast<int32_t>(kConnectorWidthMm), -1));
+}
+
+TEST_F(HwcDisplayTest, GetDisplayBoundsMmIgnoresAspectRatioOnlyScreenSize) {
+  // EDID 1.4 encodes 16:9 as header bytes {79, 0}; the kernel turns that into a
+  // 790x0 mm connector size.
+  constexpr uint8_t kAspect16x9Byte = 79;
+  constexpr uint32_t kKernelWidthMm = 790;
+
+  auto* fake_conn = fake_device->AddPipelineResourcesWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(fake_conn, nullptr);
+  fake_conn->SetMmSize(kKernelWidthMm, 0);
+  fake_conn->SetEdidBlobData(MakeEdidWithBounds(/*horiz_mm=*/0, /*vert_mm=*/0,
+                                                kAspect16x9Byte,
+                                                /*height_cm=*/0));
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(*fake_conn);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  EXPECT_EQ(display.GetDisplayBoundsMm(), std::make_pair(0, 0));
 }
 #endif
 
@@ -5609,6 +5655,130 @@ TEST_F(HwcDisplayTest,
   EXPECT_EQ(sink->GetTestCommitCount(), 0U);
   EXPECT_EQ(display.GetHdcpController()->GetHdcpState(),
             HdcpController::HdcpState::kRequested);
+}
+
+TEST_F(HwcDisplayTest,
+       StopHdcpInvalidatesCachedType1SupportForSubsequentStart) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(pipeline, nullptr);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+  auto* fake_conn = static_cast<FakeDrmConnector*>(pipeline->connector->Get());
+  fake_conn->SetContentProtectionPropertySupported(true);
+  fake_conn->SetHdcpContentTypePropertySupported(true);
+  fake_conn->SetContentProtectionEnabled(true);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  ASSERT_TRUE(display.GetPipe().atomic_state_manager->IsActive());
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->ClearHistory();
+  ASSERT_TRUE(display.StartHdcp());
+  EXPECT_EQ(sink->GetTestCommitCount(), 1U);
+  EXPECT_EQ(display.GetHdcpController()->GetPendingContentType(),
+            HdcpContentType::kType1);
+
+  StageSingleDeviceLayer(display);
+  const int callbacks_before = hwc.GetHdcpCallbackCount();
+  ValidateAcceptAndPresent(display);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+  auto* hdcp = const_cast<HdcpController*>(display.GetHdcpController());
+  ASSERT_NE(hdcp, nullptr);
+  hdcp->ExpireRequestTimeoutForTesting();
+  ASSERT_TRUE(hwc.WaitForHdcpCallbackCount(callbacks_before + 1,
+                                           std::chrono::milliseconds(
+                                               kMaxRetries * kRetryDelayMs)));
+  ASSERT_EQ(hdcp->GetHdcpState(), HdcpController::HdcpState::kEnabled);
+
+  ASSERT_TRUE(display.StopHdcp());
+  ASSERT_EQ(hdcp->GetHdcpState(), HdcpController::HdcpState::kUndesired);
+
+  // After StopHdcp(), cached Type 1 support must be cleared so a subsequent
+  // StartHdcp() re-probes and fast-fails to Type 0 when the kernel rejects
+  // Type 1.
+  sink->ClearHistory();
+  sink->SetTestCommitHook(
+      [](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+             args) {
+        if (args.size() == 1U &&
+            args[0].second.hdcp_content_type == HdcpContentType::kType1 &&
+            !args[0].second.composition) {
+          return CommitStatus::Failure(-EINVAL);
+        }
+        return CommitStatus::Success();
+      });
+
+  ASSERT_TRUE(display.StartHdcp());
+  EXPECT_EQ(sink->GetTestCommitCount(), 1U);
+  EXPECT_EQ(hdcp->GetPendingContentType(), HdcpContentType::kType0);
+  sink->SetTestCommitHook(nullptr);
+}
+
+TEST_F(HwcDisplayTest, StartHdcpOnMstReprobesType1SupportAcrossRestarts) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(pipeline, nullptr);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+  auto* fake_conn = static_cast<FakeDrmConnector*>(pipeline->connector->Get());
+  fake_conn->SetMstPath("mst:95-1");
+  fake_conn->SetContentProtectionPropertySupported(true);
+  fake_conn->SetHdcpContentTypePropertySupported(true);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  ASSERT_TRUE(display.GetPipe().atomic_state_manager->IsActive());
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  int hdcp_probe_count = 0;
+  bool reject_type1 = false;
+  sink->SetTestCommitHook(
+      [&hdcp_probe_count, &reject_type1](
+          const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+              args) {
+        if (args.size() == 1U &&
+            args[0].second.hdcp_content_type == HdcpContentType::kType1 &&
+            !args[0].second.composition) {
+          ++hdcp_probe_count;
+          if (reject_type1) {
+            return CommitStatus::Failure(-EINVAL);
+          }
+        }
+        return CommitStatus::Success();
+      });
+
+  ASSERT_TRUE(display.StartHdcp());
+  EXPECT_EQ(hdcp_probe_count, 1);
+  EXPECT_EQ(display.GetHdcpController()->GetPendingContentType(),
+            HdcpContentType::kType1);
+
+  // Within the same negotiation cycle, ValidateStagedComposition() must reuse
+  // the cached probe result rather than issuing redundant HDCP TEST_ONLY
+  // probes.
+  StageSingleDeviceLayer(display);
+  (void)display.ValidateStagedComposition();
+  EXPECT_EQ(hdcp_probe_count, 1);
+
+  // A new StartHdcp() on MST must invalidate the cache and pick up a Type 0
+  // downgrade when a Type 0 sibling joins the topology.
+  reject_type1 = true;
+  ASSERT_TRUE(display.StartHdcp());
+  EXPECT_EQ(hdcp_probe_count, 2);
+  EXPECT_EQ(display.GetHdcpController()->GetPendingContentType(),
+            HdcpContentType::kType0);
+
+  // Once the kernel allows Type 1 again, the next StartHdcp() on MST must
+  // re-probe and upgrade back to Type 1.
+  reject_type1 = false;
+  ASSERT_TRUE(display.StartHdcp());
+  EXPECT_EQ(hdcp_probe_count, 3);
+  EXPECT_EQ(display.GetHdcpController()->GetPendingContentType(),
+            HdcpContentType::kType1);
+  sink->SetTestCommitHook(nullptr);
 }
 
 }  // namespace android::drm_hwcomposer
