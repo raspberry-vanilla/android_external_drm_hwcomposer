@@ -545,11 +545,23 @@ auto DrmPlane::AtomicSetState(drmModeAtomicReq &pset, LayerData &layer,
 }
 
 auto DrmPlane::AtomicDisableColorPipeline(drmModeAtomicReq &pset) const -> int {
-  if (color_pipeline_property_ &&
-      !color_pipeline_property_.AtomicSet(pset, 0)) {
+  if (!color_pipeline_property_) {
+    return 0;
+  }
+
+  if (!color_pipeline_property_.AtomicSet(pset, 0)) {
     ALOGE("Failed to reset COLOR_PIPELINE to 0");
     return -EINVAL;
   }
+
+  // Explicitly bypass and clear DATA on each colorop so stale uAPI state
+  // and blob references do not persist after plane disable or HWC teardown.
+  for (const auto &color_op : color_pipeline_.color_ops) {
+    if (const int ret = AtomicBypassColorOp(pset, *color_op); ret != 0) {
+      return ret;
+    }
+  }
+
   return 0;
 }
 
