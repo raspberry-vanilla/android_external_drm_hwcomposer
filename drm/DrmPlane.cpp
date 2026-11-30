@@ -131,6 +131,19 @@ bool VerifyColorPipeline(
 
   return true;
 }
+
+int AtomicBypassColorOp(drmModeAtomicReq &pset, DrmColorOp &color_op) {
+  if (!color_op.SetBypassValue(pset, /*bypass=*/true)) {
+    ALOGE("Failed to set BYPASS property on %s", color_op.DumpState().c_str());
+    return -EINVAL;
+  }
+  if (color_op.GetDataProperty() &&
+      !color_op.GetDataProperty().AtomicSet(pset, 0)) {
+    ALOGE("Failed to clear DATA property on %s", color_op.DumpState().c_str());
+    return -EINVAL;
+  }
+  return 0;
+}
 }  // namespace
 
 auto DrmPlane::CreateInstance(DrmDevice &dev, uint32_t plane_id)
@@ -613,18 +626,9 @@ auto DrmPlane::AtomicSetColorPipeline(drmModeAtomicReq &pset,
                   color_op->DumpState().c_str());
             return -EINVAL;
           }
-        } else {  // Bypass
-          if (!color_op->SetBypassValue(pset, /*bypass=*/true)) {
-            ALOGE("Failed to set BYPASS property on %s",
-                  color_op->DumpState().c_str());
-            return -EINVAL;
-          }
-          if (color_op->GetDataProperty() &&
-              !color_op->GetDataProperty().AtomicSet(pset, 0)) {
-            ALOGE("Failed to clear DATA property on %s",
-                  color_op->DumpState().c_str());
-            return -EINVAL;
-          }
+        } else if (const int ret = AtomicBypassColorOp(pset, *color_op);
+                   ret != 0) {
+          return ret;
         }
         break;
       case ColorOpType::k1DLut:
@@ -652,18 +656,9 @@ auto DrmPlane::AtomicSetColorPipeline(drmModeAtomicReq &pset,
                   color_op->DumpState().c_str());
             return -EINVAL;
           }
-        } else {  // Bypass
-          if (!color_op->SetBypassValue(pset, /*bypass=*/true)) {
-            ALOGE("Failed to set BYPASS property on %s",
-                  color_op->DumpState().c_str());
-            return -EINVAL;
-          }
-          if (color_op->GetDataProperty() &&
-              !color_op->GetDataProperty().AtomicSet(pset, 0)) {
-            ALOGE("Failed to clear DATA property on %s",
-                  color_op->DumpState().c_str());
-            return -EINVAL;
-          }
+        } else if (const int ret = AtomicBypassColorOp(pset, *color_op);
+                   ret != 0) {
+          return ret;
         }
         is_degamma_color_op = !is_degamma_color_op;
         break;
@@ -672,16 +667,8 @@ auto DrmPlane::AtomicSetColorPipeline(drmModeAtomicReq &pset,
       default:
         ALOGE("Unexpected color op type on %s — bypassing",
               color_op->DumpState().c_str());
-        if (!color_op->SetBypassValue(pset, /*bypass=*/true)) {
-          ALOGE("Failed to set BYPASS property on %s",
-                color_op->DumpState().c_str());
-          return -EINVAL;
-        }
-        if (color_op->GetDataProperty() &&
-            !color_op->GetDataProperty().AtomicSet(pset, 0)) {
-          ALOGE("Failed to clear DATA property on %s",
-                color_op->DumpState().c_str());
-          return -EINVAL;
+        if (const int ret = AtomicBypassColorOp(pset, *color_op); ret != 0) {
+          return ret;
         }
     }
   }
