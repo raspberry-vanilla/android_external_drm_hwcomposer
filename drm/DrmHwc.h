@@ -190,10 +190,9 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
 
   void LogRefreshRateChanges() EXCLUDES(displays_mutex_);
 
-  // Starts HDCP by default on a newly bound display if the hotplug policy
-  // allows it. Skips internal and MST displays.
-  void MaybeStartHdcpOnHotplug(HwcDisplay &display) const
-      REQUIRES(displays_mutex_);
+  // Starts HDCP on a newly bound or replaced display if an MST sibling already
+  // has an active session or if the default hotplug policy allows it.
+  void MaybeStartHdcpOnHotplug(HwcDisplay &display) REQUIRES(displays_mutex_);
 
   // The private implementation of BindDisplay(), UnbindDisplay(), and
   // ReplaceDisplay(). The caller must hold displays_mutex_ already.
@@ -237,6 +236,10 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
   std::vector<DisplayHandle> displays_for_removal_list_;
 
   bool IsHotplugHdcpDisplay(const HwcDisplay &display) const;
+  std::vector<HwcDisplay *> GetMstSiblings(
+      const DrmDisplayPipeline &pipeline) const REQUIRES(displays_mutex_);
+  bool HasActiveMstSiblingHdcp(const HwcDisplay &display) const
+      REQUIRES(displays_mutex_);
   void InvalidateMstHdcpType1CacheForPipeline(
       const DrmDisplayPipeline &pipeline) REQUIRES(displays_mutex_);
 

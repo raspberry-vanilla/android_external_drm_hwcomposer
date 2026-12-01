@@ -123,6 +123,9 @@ class RecordingDrmHwc : public DrmHwc {
     }
     callback_cv.notify_all();
   }
+  void PrepareExplicitHdcpStart(DisplayHandle display_handle) override {
+    prepared_hdcp_starts.push_back(display_handle);
+  }
 
   bool WaitForRefreshEventCount(size_t expected_count) {
     constexpr auto kWaitTimeout = std::chrono::milliseconds(2000);
@@ -154,6 +157,7 @@ class RecordingDrmHwc : public DrmHwc {
   std::vector<std::pair<DisplayHandle, DisplayStatus>> hotplug_events;
   std::vector<std::pair<DisplayHandle, std::optional<HdcpContentType>>>
       hdcp_events;
+  std::vector<DisplayHandle> prepared_hdcp_starts;
   std::mutex callback_mutex;
   std::condition_variable callback_cv;
 };
@@ -4721,6 +4725,345 @@ TEST_F(DrmHwcTest, ReplaceDisplayInvalidatesHdcpType1CacheOnOldAndNewMstPorts) {
               HdcpContentType::kType1);
   }
   sink->SetTestCommitHook(nullptr);
+}
+
+TEST_F(DrmHwcTest, MstHotplugPropagatesActiveSiblingHdcpOnSamePhysicalPort) {
+  const ScopedTestProperty
+      disable_hdcp_prop("vendor.hwc.drm.enable_hdcp_on_hotplug", "0");
+  ReloadPropertiesForTest();
+
+  constexpr DisplayHandle kFirstMstHandle = 1;
+  constexpr DisplayHandle kIdleSiblingHandle = 2;
+  constexpr DisplayHandle kHotplugSiblingHandle = 3;
+  constexpr DisplayHandle kOtherPortMstHandle = 4;
+  constexpr DisplayHandle kOtherDevMstHandle = 5;
+
+  auto primary_pipe = CreatePipeline(/*is_external=*/false);
+  ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  auto* mst_1_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(mst_1_conn, nullptr);
+  mst_1_conn->SetMstPath("mst:95-1");
+  mst_1_conn->SetContentProtectionPropertySupported(true);
+  mst_1_conn->SetHdcpContentTypePropertySupported(true);
+  auto mst_1_pipe = CreatePipeline(*mst_1_conn);
+  ASSERT_TRUE(hwc.BindDisplay(mst_1_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  {
+    auto mst_1 = hwc.GetConstDisplay(kFirstMstHandle);
+    ASSERT_TRUE(mst_1);
+    ASSERT_NE(mst_1->Get().GetHdcpController(), nullptr);
+    EXPECT_EQ(mst_1->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+  }
+
+  // Binding a sibling when no MST display on mst:95 has HDCP active must leave
+  // HDCP undesired.
+  auto* idle_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(idle_conn, nullptr);
+  idle_conn->SetMstPath("mst:95-2");
+  idle_conn->SetContentProtectionPropertySupported(true);
+  idle_conn->SetHdcpContentTypePropertySupported(true);
+  auto idle_pipe = CreatePipeline(*idle_conn);
+  ASSERT_TRUE(hwc.BindDisplay(idle_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  {
+    auto idle_mst = hwc.GetConstDisplay(kIdleSiblingHandle);
+    ASSERT_TRUE(idle_mst);
+    ASSERT_NE(idle_mst->Get().GetHdcpController(), nullptr);
+    EXPECT_EQ(idle_mst->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+  }
+  EXPECT_TRUE(hwc.prepared_hdcp_starts.empty());
+  ASSERT_TRUE(hwc.UnbindDisplay(idle_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  // Simulate Sink 1 authenticated with Type 0 content on mst:95 while a Type 1
+  // capable Sink 2 is hotplugged onto the same MST hub without kernel HDCP
+  // termination on Sink 1.
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetTestCommitHook(
+      [](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+             args) {
+        if (args.size() == 1U &&
+            args[0].second.hdcp_content_type == HdcpContentType::kType1 &&
+            !args[0].second.composition) {
+          return CommitStatus::Failure(-EINVAL);
+        }
+        return CommitStatus::Success();
+      });
+
+  mst_1_conn->SetContentProtectionEnabled(true);
+  {
+    auto mst_1 = hwc.GetMutableDisplay(kFirstMstHandle);
+    ASSERT_TRUE(mst_1);
+    ASSERT_EQ(mst_1->Get().SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+    ASSERT_TRUE(mst_1->Get().StartHdcp());
+    EXPECT_EQ(mst_1->Get().GetHdcpController()->GetPendingContentType(),
+              HdcpContentType::kType0);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    auto* hdcp_1 = const_cast<HdcpController*>(
+        mst_1->Get().GetHdcpController());
+    hdcp_1->Requested();
+    ASSERT_TRUE(hwc.WaitForHdcpEventCount(1U));
+    ASSERT_EQ(hdcp_1->GetHdcpState(), HdcpController::HdcpState::kEnabled);
+  }
+
+  auto* mst_2_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(mst_2_conn, nullptr);
+  mst_2_conn->SetMstPath("mst:95-2");
+  mst_2_conn->SetContentProtectionPropertySupported(true);
+  mst_2_conn->SetHdcpContentTypePropertySupported(true);
+  auto mst_2_pipe = CreatePipeline(*mst_2_conn);
+  ASSERT_TRUE(hwc.BindDisplay(mst_2_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  ASSERT_EQ(hwc.prepared_hdcp_starts.size(), 1U);
+  EXPECT_EQ(hwc.prepared_hdcp_starts[0], kHotplugSiblingHandle);
+
+  {
+    auto mst_2 = hwc.GetMutableDisplay(kHotplugSiblingHandle);
+    ASSERT_TRUE(mst_2);
+    ASSERT_NE(mst_2->Get().GetHdcpController(), nullptr);
+    EXPECT_EQ(mst_2->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kDesired);
+    ASSERT_EQ(mst_2->Get().SetPowerMode(HwcDisplay::PowerMode::kOn),
+              HwcDisplay::Error::kNone);
+    ASSERT_TRUE(mst_2->Get().CreateLayer(1));
+    (void)mst_2->Get().ValidateStagedComposition();
+    EXPECT_EQ(mst_2->Get().GetHdcpController()->GetPendingContentType(),
+              HdcpContentType::kType0);
+  }
+
+  // Hotplugging on a different physical port (mst:96) or a separate DrmDevice
+  // must not inherit mst:95's HDCP session.
+  auto* other_port_conn = fake_device->AddPipelineResources(
+      /*is_external=*/true);
+  ASSERT_NE(other_port_conn, nullptr);
+  other_port_conn->SetMstPath("mst:96-1");
+  other_port_conn->SetContentProtectionPropertySupported(true);
+  other_port_conn->SetHdcpContentTypePropertySupported(true);
+  auto other_port_pipe = CreatePipeline(*other_port_conn);
+  ASSERT_TRUE(hwc.BindDisplay(other_port_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  {
+    auto other_port = hwc.GetConstDisplay(kOtherPortMstHandle);
+    ASSERT_TRUE(other_port);
+    ASSERT_NE(other_port->Get().GetHdcpController(), nullptr);
+    EXPECT_EQ(other_port->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+  }
+
+  FakeDrmDevice other_dev(&hwc.GetResMan(), /*index=*/1);
+  other_dev.GetFakeAtomicCommitSink()->SetDriveStateManager(true);
+  auto* other_dev_conn = other_dev.AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(other_dev_conn, nullptr);
+  other_dev_conn->SetMstPath("mst:95-3");
+  other_dev_conn->SetContentProtectionPropertySupported(true);
+  other_dev_conn->SetHdcpContentTypePropertySupported(true);
+  std::shared_ptr<DrmDisplayPipeline>
+      other_dev_pipe = other_dev.GetBackend().CreatePipeline(*other_dev_conn);
+  ASSERT_TRUE(hwc.BindDisplay(other_dev_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  {
+    auto other_dev_disp = hwc.GetConstDisplay(kOtherDevMstHandle);
+    ASSERT_TRUE(other_dev_disp);
+    ASSERT_NE(other_dev_disp->Get().GetHdcpController(), nullptr);
+    EXPECT_EQ(other_dev_disp->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+  }
+  EXPECT_EQ(hwc.prepared_hdcp_starts.size(), 1U);
+
+  // Client detach must still reset client-initiated MST HDCP state on all MST
+  // displays even when hotplug HDCP is enabled for SST displays.
+  const ScopedTestProperty
+      enable_hdcp_prop("vendor.hwc.drm.enable_hdcp_on_hotplug", "1");
+  ReloadPropertiesForTest();
+  hwc.DetachClient(/*had_callback=*/true);
+  {
+    auto mst_1 = hwc.GetConstDisplay(kFirstMstHandle);
+    auto mst_2 = hwc.GetConstDisplay(kHotplugSiblingHandle);
+    ASSERT_TRUE(mst_1);
+    ASSERT_TRUE(mst_2);
+    EXPECT_EQ(mst_1->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+    EXPECT_EQ(mst_2->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+  }
+
+  ASSERT_TRUE(hwc.UnbindDisplay(other_dev_pipe));
+  hwc.FinalizeDisplayBinding();
+  sink->SetTestCommitHook(nullptr);
+}
+
+TEST_F(DrmHwcTest, ReplaceDisplayPropagatesActiveMstSiblingHdcp) {
+  constexpr DisplayHandle kActiveSiblingHandle = 1;
+  constexpr DisplayHandle kReplacedHandle = 2;
+
+  auto primary_pipe = CreatePipeline(/*is_external=*/false);
+  ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  auto* active_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(active_conn, nullptr);
+  active_conn->SetMstPath("mst:96-1");
+  active_conn->SetContentProtectionPropertySupported(true);
+  active_conn->SetHdcpContentTypePropertySupported(true);
+  auto active_pipe = CreatePipeline(*active_conn);
+  ASSERT_TRUE(hwc.BindDisplay(active_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  auto* old_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(old_conn, nullptr);
+  old_conn->SetMstPath("mst:95-1");
+  old_conn->SetContentProtectionPropertySupported(true);
+  old_conn->SetHdcpContentTypePropertySupported(true);
+  auto old_pipe = CreatePipeline(*old_conn);
+  ASSERT_TRUE(hwc.BindDisplay(old_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  {
+    auto active_mst = hwc.GetMutableDisplay(kActiveSiblingHandle);
+    ASSERT_TRUE(active_mst);
+    ASSERT_TRUE(active_mst->Get().StartHdcp());
+    ASSERT_EQ(active_mst->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kDesired);
+  }
+  {
+    auto replaced_mst = hwc.GetConstDisplay(kReplacedHandle);
+    ASSERT_TRUE(replaced_mst);
+    ASSERT_EQ(replaced_mst->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+  }
+
+  auto* new_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(new_conn, nullptr);
+  new_conn->SetMstPath("mst:96-2");
+  new_conn->SetContentProtectionPropertySupported(true);
+  new_conn->SetHdcpContentTypePropertySupported(true);
+  auto new_pipe = CreatePipeline(*new_conn);
+
+  old_conn->MarkDeleted();
+  hwc.prepared_hdcp_starts.clear();
+  ASSERT_TRUE(hwc.ReplaceDisplay(old_pipe, new_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  ASSERT_EQ(hwc.prepared_hdcp_starts.size(), 1U);
+  EXPECT_EQ(hwc.prepared_hdcp_starts[0], kReplacedHandle);
+  {
+    auto replaced_mst = hwc.GetConstDisplay(kReplacedHandle);
+    ASSERT_TRUE(replaced_mst);
+    ASSERT_NE(replaced_mst->Get().GetHdcpController(), nullptr);
+    EXPECT_EQ(replaced_mst->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kDesired);
+  }
+}
+
+TEST_F(DrmHwcTest,
+       StartHdcpPropagatesOnlyToSameDeviceMstSiblingsAndSkipsHeadless) {
+  constexpr DisplayHandle kFirstMstHandle = 1;
+  constexpr DisplayHandle kSiblingMstHandle = 2;
+  constexpr DisplayHandle kOtherPortMstHandle = 3;
+  constexpr DisplayHandle kOtherDevMstHandle = 4;
+
+  auto primary_pipe = CreatePipeline(/*is_external=*/false);
+  ASSERT_TRUE(hwc.BindDisplay(primary_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  auto* mst_1_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(mst_1_conn, nullptr);
+  mst_1_conn->SetMstPath("mst:95-1");
+  mst_1_conn->SetContentProtectionPropertySupported(true);
+  mst_1_conn->SetHdcpContentTypePropertySupported(true);
+  auto mst_1_pipe = CreatePipeline(*mst_1_conn);
+  ASSERT_TRUE(hwc.BindDisplay(mst_1_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  auto* mst_2_conn = fake_device->AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(mst_2_conn, nullptr);
+  mst_2_conn->SetMstPath("mst:95-2");
+  mst_2_conn->SetContentProtectionPropertySupported(true);
+  mst_2_conn->SetHdcpContentTypePropertySupported(true);
+  auto mst_2_pipe = CreatePipeline(*mst_2_conn);
+  ASSERT_TRUE(hwc.BindDisplay(mst_2_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  auto* other_port_conn = fake_device->AddPipelineResources(
+      /*is_external=*/true);
+  ASSERT_NE(other_port_conn, nullptr);
+  other_port_conn->SetMstPath("mst:96-1");
+  other_port_conn->SetContentProtectionPropertySupported(true);
+  other_port_conn->SetHdcpContentTypePropertySupported(true);
+  auto other_port_pipe = CreatePipeline(*other_port_conn);
+  ASSERT_TRUE(hwc.BindDisplay(other_port_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  FakeDrmDevice other_dev(&hwc.GetResMan(), /*index=*/1);
+  other_dev.GetFakeAtomicCommitSink()->SetDriveStateManager(true);
+  auto* other_dev_conn = other_dev.AddPipelineResources(/*is_external=*/true);
+  ASSERT_NE(other_dev_conn, nullptr);
+  other_dev_conn->SetMstPath("mst:95-3");
+  other_dev_conn->SetContentProtectionPropertySupported(true);
+  other_dev_conn->SetHdcpContentTypePropertySupported(true);
+  std::shared_ptr<DrmDisplayPipeline>
+      other_dev_pipe = other_dev.GetBackend().CreatePipeline(*other_dev_conn);
+  ASSERT_TRUE(hwc.BindDisplay(other_dev_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  // Put kPrimaryDisplay into headless mode (null pipeline) while MST displays
+  // remain bound so StartHdcp() exercises GetMstSiblings() alongside both a
+  // headless display and a cross-device MST display.
+  {
+    auto primary = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(primary);
+    ASSERT_TRUE(primary->Get().SetPipeline({}));
+    ASSERT_TRUE(primary->Get().IsInHeadlessMode());
+  }
+
+  hwc.prepared_hdcp_starts.clear();
+  EXPECT_EQ(hwc.StartHdcp(kFirstMstHandle), DrmHwc::StartHdcpResult::kSuccess);
+
+  constexpr size_t kExpectedPreparedStarts = 2;
+  ASSERT_EQ(hwc.prepared_hdcp_starts.size(), kExpectedPreparedStarts);
+  EXPECT_EQ(hwc.prepared_hdcp_starts[0], kFirstMstHandle);
+  EXPECT_EQ(hwc.prepared_hdcp_starts[1], kSiblingMstHandle);
+
+  {
+    auto mst_1 = hwc.GetConstDisplay(kFirstMstHandle);
+    auto mst_2 = hwc.GetConstDisplay(kSiblingMstHandle);
+    auto other_port = hwc.GetConstDisplay(kOtherPortMstHandle);
+    auto other_dev_disp = hwc.GetConstDisplay(kOtherDevMstHandle);
+    ASSERT_TRUE(mst_1);
+    ASSERT_TRUE(mst_2);
+    ASSERT_TRUE(other_port);
+    ASSERT_TRUE(other_dev_disp);
+    EXPECT_EQ(mst_1->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kDesired);
+    EXPECT_EQ(mst_2->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kDesired);
+    EXPECT_EQ(other_port->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+    EXPECT_EQ(other_dev_disp->Get().GetHdcpController()->GetHdcpState(),
+              HdcpController::HdcpState::kUndesired);
+  }
+
+  // Starting HDCP on a headless display when forced HDCP is active must also
+  // succeed without dereferencing a null pipeline.
+  {
+    const ScopedTestProperty force_hdcp_prop("vendor.hwc.drm.force_hdcp_level",
+                                             "0");
+    EXPECT_EQ(hwc.StartHdcp(kPrimaryDisplay),
+              DrmHwc::StartHdcpResult::kSuccess);
+  }
+
+  ASSERT_TRUE(hwc.UnbindDisplay(other_dev_pipe));
+  hwc.FinalizeDisplayBinding();
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)
