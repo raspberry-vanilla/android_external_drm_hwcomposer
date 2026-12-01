@@ -15,6 +15,7 @@
  */
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -24,6 +25,7 @@
 #include "compositor/ICompositorDisplay.h"
 #include "compositor/LayerData.h"
 #include "compositor/PresentedCompositionCache.h"
+#include "compositor/mapper/MapperUtils.h"
 #include "hwc/HwcLayer.h"
 
 namespace android::drm_hwcomposer {
@@ -55,6 +57,8 @@ bool ValidationRequestContext::Set(const ICompositorDisplay& display,
     display_rects_.reserve(layers_size);
     alphas_.clear();
     alphas_.reserve(layers_size);
+    opaqueness_.clear();
+    opaqueness_.reserve(layers_size);
   }
 
   for (const auto* layer : layers) {
@@ -64,6 +68,7 @@ bool ValidationRequestContext::Set(const ICompositorDisplay& display,
     src_rects_.emplace_back(layer_data.pi.source_crop);
     display_rects_.emplace_back(layer_data.pi.display_frame);
     alphas_.emplace_back(layer_data.pi.alpha);
+    opaqueness_.emplace_back(static_cast<uint8_t>(IsOpaque(layer)));
   }
 
   display_ = &display;
@@ -80,6 +85,7 @@ void ValidationRequestContext::Reset() {
   src_rects_.clear();
   display_rects_.clear();
   alphas_.clear();
+  opaqueness_.clear();
 
   display_ = nullptr;
   color_matrix_.reset();

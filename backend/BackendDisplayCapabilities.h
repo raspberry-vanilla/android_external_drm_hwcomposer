@@ -72,6 +72,10 @@ class BackendDisplayCapabilities {
     return std::nullopt;
   }
 
+  virtual bool SkipHolePunchLayerReordering() const {
+    return false;
+  }
+
   virtual ~BackendDisplayCapabilities() = 0;
 };
 

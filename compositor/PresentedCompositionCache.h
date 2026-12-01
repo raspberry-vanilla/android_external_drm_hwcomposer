@@ -17,6 +17,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -62,6 +63,10 @@ class ValidationRequestContext {
   const std::vector<float>& GetAlphas() const {
     return alphas_;
   }
+  // uint8_t to avoid std::vector<bool>.
+  const std::vector<uint8_t>& GetOpaqueness() const {
+    return opaqueness_;
+  }
   const ICompositorDisplay* GetDisplay() const {
     return display_;
   }
@@ -79,6 +84,7 @@ class ValidationRequestContext {
   std::vector<SrcRectInfo> src_rects_;
   std::vector<DstRectInfo> display_rects_;
   std::vector<float> alphas_;
+  std::vector<uint8_t> opaqueness_;
 
   // Display properties.
   const ICompositorDisplay* display_ = nullptr;  // Pointer may be dangling.

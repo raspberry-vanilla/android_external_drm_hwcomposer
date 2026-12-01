@@ -52,6 +52,7 @@ cc_defaults {
     cflags: [
         "-Wall",
         "-Werror",
+        "-Wthread-safety",
     ],
 
     cppflags: [
@@ -90,6 +91,7 @@ filegroup {
         "compositor/ShortCircuitor.cpp",
         "compositor/mapper/CursorLayerMapper.cpp",
         "compositor/mapper/ForceClientCompositionLayerMapper.cpp",
+        "compositor/mapper/HolePunchUnderlayMapper.cpp",
         "compositor/mapper/LayerCachingMapper.cpp",
         "compositor/mapper/LeftoverLayerMapper.cpp",
         "compositor/mapper/MapperUtils.cpp",
@@ -194,6 +196,7 @@ cc_defaults {
         "-DUSE_IMAPPER4_METADATA_API",
         "-Wall",
         "-Werror",
+        "-Wthread-safety",
     ],
 }
 
@@ -373,11 +376,14 @@ cc_test_host {
         "compositor/mapper/CursorLayerMapperTest.cpp",
         "compositor/mapper/ForceClientCompositionLayerMapper.cpp",
         "compositor/mapper/ForceClientCompositionLayerMapperTest.cpp",
+        "compositor/mapper/HolePunchUnderlayMapper.cpp",
+        "compositor/mapper/HolePunchUnderlayMapperTest.cpp",
         "compositor/mapper/LayerCachingMapper.cpp",
         "compositor/mapper/LayerCachingMapperTest.cpp",
         "compositor/mapper/LeftoverLayerMapper.cpp",
         "compositor/mapper/LeftoverLayerMapperTest.cpp",
         "compositor/mapper/MapperUtils.cpp",
+        "compositor/mapper/MapperUtilsTest.cpp",
         "compositor/mapper/UnderlayMapper.cpp",
         "compositor/mapper/UnderlayMapperTest.cpp",
         "drm/DrmAtomicCommitSink.cpp",
@@ -455,6 +461,11 @@ cc_test_host {
     ],
     header_libs: [
         "drm_hwcomposer_sdm_stub_headers",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wthread-safety",
     ],
     cppflags: [
         "-DHAS_LZ4",

@@ -32,4 +32,8 @@ namespace android::drm_hwcomposer {
 // without issuing a test in kernel.
 [[nodiscard]] bool DisplayCanUseCursorPlane(const ICompositorDisplay* display,
                                             const HwcLayer* cursor_layer);
+
+[[nodiscard]] bool IsVideoBufferFormat(const HwcLayer* layer);
+
+[[nodiscard]] bool IsOpaque(const HwcLayer* layer);
 }  // namespace android::drm_hwcomposer

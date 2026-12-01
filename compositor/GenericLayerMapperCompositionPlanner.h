@@ -21,6 +21,7 @@
 #include "compositor/CompositionPlanner.h"
 #include "compositor/mapper/CursorLayerMapper.h"
 #include "compositor/mapper/ForceClientCompositionLayerMapper.h"
+#include "compositor/mapper/HolePunchUnderlayMapper.h"
 #include "compositor/mapper/LayerCachingMapper.h"
 #include "compositor/mapper/LayerMapper.h"
 #include "compositor/mapper/LeftoverLayerMapper.h"
@@ -38,7 +39,8 @@ class HwcLayer;
 class GenericLayerMapperCompositionPlanner : public CompositionPlanner {
  public:
   explicit GenericLayerMapperCompositionPlanner(
-      LayerMapper::MappingValidator backend_validator = nullptr);
+      LayerMapper::MappingValidator backend_validator = nullptr,
+      bool enable_client_target_hole_punch = false);
   ~GenericLayerMapperCompositionPlanner() override = default;
 
   ValidationResult ValidateDisplay(const ICompositorDisplay* display) override;
@@ -63,7 +65,10 @@ class GenericLayerMapperCompositionPlanner : public CompositionPlanner {
   LayerCachingMapper layer_caching_mapper_;
   LeftoverLayerMapper leftover_mapper_;
   UnderlayMapper underlay_mapper_;
+  HolePunchUnderlayMapper hole_punch_mapper_;
   LayerMapper::MappingValidator backend_validator_;
+
+  const bool enable_client_target_hole_punch_;
 };
 
 }  // namespace android::drm_hwcomposer

@@ -62,7 +62,6 @@
 #include "compositor/DisplayInfo.h"
 #include "compositor/LayerData.h"
 #include "drm/DrmFbImporter.h"
-#include "drm/DrmHwc.h"
 #include "drm/ResourceManager.h"
 #include "hwc/HwcDisplay.h"
 #include "hwc/HwcLayer.h"
@@ -81,7 +80,6 @@ using ::android::drm_hwcomposer::ColorUtil;
 using ::android::drm_hwcomposer::CompositionType;
 using ::android::drm_hwcomposer::DamageInfo;
 using ::android::drm_hwcomposer::DrmFbIdHandle;
-using ::android::drm_hwcomposer::DrmHwc;
 using ::android::drm_hwcomposer::DstRectInfo;
 using ::android::drm_hwcomposer::DupFd;
 using ::android::drm_hwcomposer::GrallocBufferCache;
@@ -462,32 +460,24 @@ std::optional<DamageInfo> AidlToDamage(
 
 // Layer commands
 
-void DispatchLayerCommand(DrmHwc& hwc, int64_t display_handle,
-                          const LayerCommand& command,
+void DispatchLayerCommand(HwcDisplay& display, const LayerCommand& command,
                           CommandResultWriter& cmd_result_writer) {
-  auto* display = hwc.GetDisplay(display_handle);
-  if (display == nullptr) {
-    cmd_result_writer.AddError(hwc3::Error::kBadDisplay);
-    return;
-  }
-
   auto batch_command = command.layerLifecycleBatchCommandType;
   if (batch_command == LayerLifecycleBatchCommandType::CREATE) {
-    if (!display->CreateLayer(command.layer)) {
+    if (!display.CreateLayer(command.layer)) {
       cmd_result_writer.AddError(hwc3::Error::kBadLayer);
       return;
     }
   }
 
   if (batch_command == LayerLifecycleBatchCommandType::DESTROY) {
-    if (!display->DestroyLayer(command.layer)) {
+    if (!display.DestroyLayer(command.layer)) {
       cmd_result_writer.AddError(hwc3::Error::kBadLayer);
     }
-
     return;
   }
 
-  auto* layer = display->get_layer(command.layer);
+  auto* layer = display.get_layer(command.layer);
   if (layer == nullptr) {
     cmd_result_writer.AddError(hwc3::Error::kBadLayer);
     return;
@@ -495,14 +485,14 @@ void DispatchLayerCommand(DrmHwc& hwc, int64_t display_handle,
 
   if (command.luts) {
     ALOGI("setLayerLuts unsupported: display=%lld layer=%lld",
-          (long long)display_handle, (long long)command.layer);
+          (long long)display.GetHandle(), (long long)command.layer);
     cmd_result_writer.AddError(hwc3::Error::kUnsupported);
     return;
   }
 
   // If the requested composition type is not supported, the HWC should return
   // an error and not process any further commands.
-  if (!IsSupportedCompositionType(*display, command.composition)) {
+  if (!IsSupportedCompositionType(display, command.composition)) {
     cmd_result_writer.AddError(hwc3::Error::kUnsupported);
     return;
   }
@@ -586,37 +576,25 @@ void DispatchLayerCommand(DrmHwc& hwc, int64_t display_handle,
 
 // Display commands
 
-void ExecuteSetDisplayBrightness(DrmHwc& hwc, int64_t display_handle,
+void ExecuteSetDisplayBrightness(HwcDisplay& display,
                                  const DisplayBrightness& brightness,
                                  CommandResultWriter& cmd_result_writer) {
-  auto* display = hwc.GetDisplay(display_handle);
-  if (display == nullptr) {
-    cmd_result_writer.AddError(hwc3::Error::kBadDisplay);
-    return;
-  }
-
-  if (!display->HasBacklight()) {
+  if (!display.HasBacklight()) {
     cmd_result_writer.AddError(hwc3::Error::kUnsupported);
     return;
   }
 
-  if (!display->SetBrightness(brightness.brightness)) {
+  if (!display.SetBrightness(brightness.brightness)) {
     cmd_result_writer.AddError(hwc3::Error::kBadParameter);
   }
 
-  display->SetBrightnessNits(brightness.brightnessNits);
+  display.SetBrightnessNits(brightness.brightnessNits);
 }
 
-void ExecuteSetDisplayClientTarget(DrmHwc& hwc, int64_t display_handle,
+void ExecuteSetDisplayClientTarget(HwcDisplay& display,
                                    const ClientTarget& command,
                                    CommandResultWriter& cmd_result_writer) {
-  auto* display = hwc.GetDisplay(display_handle);
-  if (display == nullptr) {
-    cmd_result_writer.AddError(hwc3::Error::kBadDisplay);
-    return;
-  }
-
-  auto& client_layer = display->GetClientLayer();
+  auto& client_layer = display.GetClientLayer();
   auto buffer_cache = GetBufferCache(display, client_layer);
 
   std::unique_ptr<const native_handle_t, NativeHandleDeleter> raw_buffer;
@@ -652,29 +630,22 @@ void ExecuteSetDisplayClientTarget(DrmHwc& hwc, int64_t display_handle,
   };
   client_layer.SetLayerProperties(properties);
 
-  cmd_result_writer.AddClientTarget(display_handle, command.dataspace,
+  cmd_result_writer.AddClientTarget(display.GetHandle(), command.dataspace,
                                     ToPixelFormat(
-                                        display->GetClientTargetFormat()));
+                                        display.GetClientTargetFormat()));
 }
 
-void ExecuteSetDisplayOutputBuffer(DrmHwc& hwc, int64_t display_handle,
-                                   const Buffer& buffer,
+void ExecuteSetDisplayOutputBuffer(HwcDisplay& display, const Buffer& buffer,
                                    CommandResultWriter& cmd_result_writer) {
-  auto* display = hwc.GetDisplay(display_handle);
-  if (display == nullptr) {
-    cmd_result_writer.AddError(hwc3::Error::kBadDisplay);
-    return;
-  }
-
-  if (display->GetDisplayType() != HwcDisplay::DisplayType::kVirtual) {
+  if (display.GetDisplayType() != HwcDisplay::DisplayType::kVirtual) {
     cmd_result_writer.AddError(hwc3::Error::kBadLayer);
     return;
   }
 
-  auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
+  auto hwc3_display = DrmHwcThree::GetHwc3Display(display);
   if (!hwc3_display->output_buffer_cache) {
     hwc3_display->output_buffer_cache = std::make_shared<GrallocBufferCache>(
-        [display](auto& bi) -> std::shared_ptr<DrmFbIdHandle> {
+        [&display](auto& bi) -> std::shared_ptr<DrmFbIdHandle> {
           return ImportFb(display, bi);
         });
   }
@@ -692,7 +663,7 @@ void ExecuteSetDisplayOutputBuffer(DrmHwc& hwc, int64_t display_handle,
                                                             raw_buffer.get())
                                                       : std::nullopt,
                                            MakeSharedFd(fence), buffer.slot);
-  if (!hwc_buffer || !display->SetWritebackBuffer(*hwc_buffer)) {
+  if (!hwc_buffer || !display.SetWritebackBuffer(*hwc_buffer)) {
     cmd_result_writer.AddError(hwc3::Error::kBadLayer);
     return;
   }
@@ -733,20 +704,20 @@ void NativeHandleDeleter::operator()(const native_handle_t* h) const {
   }
 }
 
-auto ImportFb(const HwcDisplay* display, BufferInfo& bi)
+auto ImportFb(const HwcDisplay& display, BufferInfo& bi)
     -> std::shared_ptr<DrmFbIdHandle> {
-  if (display->IsInHeadlessMode()) {
+  if (display.IsInHeadlessMode()) {
     return nullptr;
   }
-  return display->GetPipe().importer->GetOrCreateFbId(&bi);
+  return display.GetPipe().importer->GetOrCreateFbId(&bi);
 }
 
-auto GetBufferCache(HwcDisplay* parent, HwcLayer& layer)
+auto GetBufferCache(const HwcDisplay& parent, HwcLayer& layer)
     -> std::shared_ptr<GrallocBufferCache> {
   auto frontend_private_data = layer.GetFrontendPrivateData();
   if (!frontend_private_data) {
     frontend_private_data = std::make_shared<GrallocBufferCache>(
-        [parent](auto& bi) -> std::shared_ptr<DrmFbIdHandle> {
+        [&parent](auto& bi) -> std::shared_ptr<DrmFbIdHandle> {
           return ImportFb(parent, bi);
         });
     layer.SetFrontendPrivateData(frontend_private_data);
@@ -759,19 +730,20 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   ATRACE_CALL();
 
   const int64_t display_handle = command.display;
-  HwcDisplay* display = hwc.GetDisplay(display_handle);
-  if (display == nullptr) {
+  auto get_display_result = hwc.GetMutableDisplay(display_handle);
+  if (!get_display_result) {
     cmd_result_writer.AddError(hwc3::Error::kBadDisplay);
     return;
   }
+  HwcDisplay& display = get_display_result->Get();
 
   if (command.activeConfig) {
     ::android::drm_hwcomposer::QueuedConfigTiming unused_timing{};
     HwcDisplay::ConfigError
-        error = display->QueueConfig(command.activeConfig->configId,
-                                     ::android::drm_hwcomposer::
-                                         ResourceManager::GetTimeMonotonicNs(),
-                                     &unused_timing);
+        error = display.QueueConfig(command.activeConfig->configId,
+                                    ::android::drm_hwcomposer::ResourceManager::
+                                        GetTimeMonotonicNs(),
+                                    &unused_timing);
     if (error == HwcDisplay::kSeamlessNotAllowed) {
       ALOGE_IF(command.activeConfig->seamlessRequired,
                "Seamless modeset not possible with requested config=%d. "
@@ -779,7 +751,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
                "back to a blocking full modeset.",
                command.activeConfig->configId);
 
-      error = display->SetConfig(command.activeConfig->configId);
+      error = display.SetConfig(command.activeConfig->configId);
     }
     if (error != HwcDisplay::ConfigError::kNone) {
       ALOGE("Invalid desired mode: %d", static_cast<int32_t>(error));
@@ -810,30 +782,29 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   }
 
   for (const auto& layer_cmd : command.layers) {
-    DispatchLayerCommand(hwc, command.display, layer_cmd, cmd_result_writer);
+    DispatchLayerCommand(display, layer_cmd, cmd_result_writer);
   }
   if (cmd_result_writer.HasError()) {
     return;
   }
 
   if (command.brightness) {
-    ExecuteSetDisplayBrightness(hwc, command.display, *command.brightness,
+    ExecuteSetDisplayBrightness(display, *command.brightness,
                                 cmd_result_writer);
   }
   if (command.clientTarget) {
-    ExecuteSetDisplayClientTarget(hwc, command.display, *command.clientTarget,
+    ExecuteSetDisplayClientTarget(display, *command.clientTarget,
                                   cmd_result_writer);
   }
   if (command.virtualDisplayOutputBuffer) {
-    ExecuteSetDisplayOutputBuffer(hwc, command.display,
-                                  *command.virtualDisplayOutputBuffer,
+    ExecuteSetDisplayOutputBuffer(display, *command.virtualDisplayOutputBuffer,
                                   cmd_result_writer);
   }
 
   std::optional<std::array<float, kCtmSize>> ctm = AidlToColorTransformMatrix(
       command.colorTransformMatrix);
   if (ctm) {
-    display->SetColorTransformMatrix(ctm.value());
+    display.SetColorTransformMatrix(ctm.value());
   }
 
   bool shall_present_now = false;
@@ -841,7 +812,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   DisplayChanges changes{};
   if (command.validateDisplay || command.presentOrValidateDisplay) {
     auto [changed_layers,
-          punch_out_layers] = display->ValidateStagedComposition();
+          punch_out_layers] = display.ValidateStagedComposition();
     for (auto [layer_id, composition_type] : changed_layers) {
       changes.AddLayerCompositionChange(command.display, layer_id,
                                         ToAidlComposition(composition_type));
@@ -851,12 +822,12 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
     }
     cmd_result_writer.AddChanges(changes);
 
-    if (display->HasHdrOutput()) {
+    if (display.HasHdrOutput()) {
       std::vector<DisplayLuts::LayerLut> layer_luts;
       constexpr int32_t kLutSize = ColorUtil::kHdrBoostLut.size();
       const SharedFd& lut_fd = GetCachedHdrBoostLutFd();
       if (lut_fd) {
-        for (auto& [layer_id, layer] : display->layers()) {
+        for (auto& [layer_id, layer] : display.layers()) {
           if (layer.GetLayerData().transfer_func == TransferFunction::kPq) {
             int dup_fd = DupFd(lut_fd);
             if (dup_fd >= 0) {
@@ -885,7 +856,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
       }
     }
 
-    auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
+    auto hwc3_display = DrmHwcThree::GetHwc3Display(display);
     hwc.ClearMustValidateDisplay(display_handle);
     hwc3_display->desired_present_time = AidlToPresentTimeNs(
         command.expectedPresentTime);
@@ -893,7 +864,7 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
 
   if (command.presentOrValidateDisplay) {
     auto result = PresentOrValidate::Result::Validated;
-    if (!display->NeedsClientLayerUpdate() && !changes.HasAnyChanges()) {
+    if (!display.NeedsClientLayerUpdate() && !changes.HasAnyChanges()) {
       ALOGV("Skipping SF roundtrip for display %" PRId64, display_handle);
       result = PresentOrValidate::Result::Presented;
       shall_present_now = true;
@@ -902,11 +873,11 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
   }
 
   if (command.acceptDisplayChanges) {
-    display->AcceptValidatedComposition();
+    display.AcceptValidatedComposition();
   }
 
   if (command.presentDisplay || shall_present_now) {
-    auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
+    auto hwc3_display = DrmHwcThree::GetHwc3Display(display);
     if (hwc.GetMustValidateDisplay(display_handle)) {
       cmd_result_writer.AddError(hwc3::Error::kNotValidated);
       return;
@@ -914,9 +885,9 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
 
     ::android::drm_hwcomposer::SharedFd present_fence;
     std::vector<HwcDisplay::ReleaseFence> release_fences;
-    bool ret = display->PresentStagedComposition(hwc3_display
-                                                     ->desired_present_time,
-                                                 present_fence, release_fences);
+    bool ret = display
+                   .PresentStagedComposition(hwc3_display->desired_present_time,
+                                             present_fence, release_fences);
 
     if (!ret) {
       cmd_result_writer.AddError(hwc3::Error::kBadDisplay);

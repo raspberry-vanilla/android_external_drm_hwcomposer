@@ -25,12 +25,14 @@
 #include <gtest/gtest.h>
 #include <xf86drmMode.h>
 
+#include "bufferinfo/BufferInfo.h"
 #include "compositor/CompositionPlanner.h"
 #include "compositor/CompositorTestUtils.h"
 #include "compositor/DisplayInfo.h"
 #include "compositor/LayerData.h"
 #include "compositor/PresentedCompositionCache.h"
 #include "compositor/ShortCircuitor.h"
+#include "compositor/mapper/MapperUtils.h"
 #include "drm/DrmTestUtils.h"
 
 namespace android::drm_hwcomposer {
@@ -329,6 +331,22 @@ TEST_F(ShortCircuitorTest, DifferentAlphas) {
     const auto new_alpha = layers.front().GetLayerData().pi.alpha == 1.F ? 0.5F
                                                                          : 1.F;
     layers.front().SetLayerProperties({.alpha = new_alpha});
+    return ValidationRequestContext{display, ToConstPtrList(layers)};
+  });
+
+  ASSERT_NO_FATAL_FAILURE(Test(kDefaultConfig, Expectation::kFullValidation));
+}
+
+TEST_F(ShortCircuitorTest, DifferentOpaqueness) {
+  // Override the current request to flip a non-cursor layer's opaqueness
+  // without changing its alpha.
+  SetCurrentRequestOverride([](MockCompositorDisplay& display,
+                               LayerList& layers) -> ValidationRequestContext {
+    const bool was_opaque = IsOpaque(&layers.front());
+    const auto new_blend_mode = was_opaque ? BufferBlendMode::kPreMult
+                                           : BufferBlendMode::kNone;
+    layers.front().SetLayerProperties({.blend_mode = new_blend_mode});
+    EXPECT_NE(IsOpaque(&layers.front()), was_opaque);
     return ValidationRequestContext{display, ToConstPtrList(layers)};
   });
 

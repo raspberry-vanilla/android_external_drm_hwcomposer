@@ -293,4 +293,8 @@ std::optional<std::vector<Hdr>> SdmDisplayCapabilities::GetHdrTypesOverride()
   return types;
 }
 
+bool SdmDisplayCapabilities::SkipHolePunchLayerReordering() const {
+  return true;
+}
+
 }  // namespace android::drm_hwcomposer

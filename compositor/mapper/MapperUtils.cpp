@@ -15,6 +15,9 @@
  */
 #include "compositor/mapper/MapperUtils.h"
 
+#include <drm/drm_fourcc.h>
+
+#include <cstdint>
 #include <memory>
 
 #include "compositor/ICompositorDisplay.h"
@@ -23,6 +26,31 @@
 #include "hwc/HwcLayer.h"
 
 namespace android::drm_hwcomposer {
+namespace {
+
+#ifndef DRM_FORMAT_P010
+#define DRM_FORMAT_P010 fourcc_code('P', '0', '1', '0')
+#endif
+
+bool FourccHasNoOpacityChannel(uint32_t format) {
+  constexpr uint32_t kFirstChannelX = fourcc_code('X', 0, 0, 0);
+  constexpr uint32_t kMaskFirstChannel = 0xff;
+  constexpr uint32_t kSecondChannelX = fourcc_code(0, 'X', 0, 0);
+  constexpr uint32_t kMaskSecondChannel = 0xff00;
+
+  return (format & kMaskFirstChannel) == kFirstChannelX ||
+         (format & kMaskSecondChannel) == kSecondChannelX;
+}
+
+bool IsOpaqueBufferFormat(const HwcLayer* layer) {
+  const auto& buffer_info = layer->GetLayerData().bi;
+  // Formats are from BufferInfoGetter::DrmFormatToBpp().
+  return buffer_info.has_value() &&
+         (buffer_info->format == DRM_FORMAT_NV12 ||
+          buffer_info->format == DRM_FORMAT_P010 ||
+          FourccHasNoOpacityChannel(buffer_info->format));
+}
+}  // namespace
 
 bool IsLayerCached(const HwcLayer& layer) {
   const float alpha = layer.GetLayerData().pi.alpha;
@@ -59,4 +87,37 @@ bool DisplayCanUseCursorPlane(const ICompositorDisplay* display,
          // TODO: Add a check for cursor plane color transform support.
          !display->CursorPlaneNeedsColorPipeline(*cursor_layer);
 }
+
+bool IsVideoBufferFormat(const HwcLayer* layer) {
+  const auto& buffer_info = layer->GetLayerData().bi;
+  return buffer_info.has_value() && (buffer_info->format == DRM_FORMAT_NV12 ||
+                                     buffer_info->format == DRM_FORMAT_P010);
+}
+
+bool IsOpaque(const HwcLayer* layer) {
+  const auto& layer_data = layer->GetLayerData();
+
+  if (layer_data.pi.alpha < kAlphaOpaque) {
+    return false;
+  }
+
+  if (layer_data.solid_color.has_value()) {
+    return layer_data.solid_color->a >= kAlphaOpaque;
+  }
+
+  if (IsOpaqueBufferFormat(layer)) {
+    return true;
+  }
+
+  // SurfaceFlinger marks the |blend_mode| to kNone if and only if it considers
+  // the layer to be fully opaque. Refer to how
+  // LayerFECompositionState::isOpaque is set.
+  if (layer_data.bi.has_value() &&
+      layer_data.bi->blend_mode == BufferBlendMode::kNone) {
+    return true;
+  }
+
+  return false;
+}
+
 };  // namespace android::drm_hwcomposer

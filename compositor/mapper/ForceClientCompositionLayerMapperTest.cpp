@@ -44,6 +44,21 @@ TEST(ForceClientCompositionLayerMapperTest, Force) {
                                                           .bottom = 1080},
                                                     /*z_order=*/1,
                                                     CompositionType::kDevice);
+  HwcLayer
+      hole_punch = CompositorTestUtils::CreateLayer(&mock_display,
+                                                    IRect{.left = 0,
+                                                          .top = 0,
+                                                          .right = 1920,
+                                                          .bottom = 1080},
+                                                    /*z_order=*/1,
+                                                    CompositionType::kDevice);
+  HwcLayer client = CompositorTestUtils::CreateLayer(&mock_display,
+                                                     IRect{.left = 0,
+                                                           .top = 0,
+                                                           .right = 1920,
+                                                           .bottom = 1080},
+                                                     /*z_order=*/1,
+                                                     CompositionType::kClient);
   HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
                                                      IRect{.left = 0,
                                                            .top = 0,
@@ -52,9 +67,14 @@ TEST(ForceClientCompositionLayerMapperTest, Force) {
                                                      /*z_order=*/4,
                                                      CompositionType::kCursor);
 
-  std::vector<LayerMapping> mappings = {{&non_cursor,
-                                         CompositionType::kInvalid},
-                                        {&cursor, CompositionType::kInvalid}};
+  std::vector<LayerMapping> mappings = {{&non_cursor, CompositionType::kInvalid,
+                                         /*is_hole_punch_candidate*/ false},
+                                        {&hole_punch, CompositionType::kDevice,
+                                         /*is_hole_punch_candidate*/ true},
+                                        {&client, CompositionType::kClient,
+                                         /*is_hole_punch_candidate*/ false},
+                                        {&cursor, CompositionType::kInvalid,
+                                         /*is_hole_punch_candidate*/ false}};
 
   std::vector<LayerMapping>
       result = mapper.AssignLayers(mappings,
@@ -66,6 +86,15 @@ TEST(ForceClientCompositionLayerMapperTest, Force) {
               ElementsAre(AllOf(Field(&LayerMapping::layer, &non_cursor),
                                 Field(&LayerMapping::composition_type,
                                       CompositionType::kClient)),
+                          AllOf(Field(&LayerMapping::layer, &hole_punch),
+                                Field(&LayerMapping::composition_type,
+                                      CompositionType::kClient),
+                                Field(&LayerMapping::is_hole_punch_candidate,
+                                      false)),
+                          AllOf(Field(&LayerMapping::layer, &client),
+                                Field(&LayerMapping::composition_type,
+                                      CompositionType::kClient)),
+
                           AllOf(Field(&LayerMapping::layer, &cursor),
                                 Field(&LayerMapping::composition_type,
                                       CompositionType::kClient))));

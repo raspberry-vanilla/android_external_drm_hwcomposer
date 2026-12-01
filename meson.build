@@ -24,6 +24,7 @@ src_common = files(
     'compositor/ShortCircuitor.cpp',
     'compositor/mapper/CursorLayerMapper.cpp',
     'compositor/mapper/ForceClientCompositionLayerMapper.cpp',
+    'compositor/mapper/HolePunchUnderlayMapper.cpp',
     'compositor/mapper/LayerCachingMapper.cpp',
     'compositor/mapper/LeftoverLayerMapper.cpp',
     'compositor/mapper/MapperUtils.cpp',
@@ -69,6 +70,8 @@ cpp_compiler = meson.get_compiler('cpp')
 
 common_cpp_flags = [
     '-DUSE_IMAPPER4_METADATA_API',
+    '-D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS',
+    '-Wthread-safety',
 ]
 
 if cpp_compiler.get_define('__ANDROID_API__') == ''

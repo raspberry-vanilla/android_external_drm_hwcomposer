@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -43,6 +44,7 @@
 #include "hwc/HwcDisplayConfigs.h"
 #include "stats/DisplayRefreshRatesChangedAtomReporter.h"
 #include "stats/Stats.h"
+#include "utils/Threading.h"
 #include "utils/log.h"
 #include "utils/properties.h"
 
@@ -95,6 +97,7 @@ DrmHwc::DrmHwc()
     : resource_manager_(this),
       dump_stats_tracker_(this),
       refresh_rates_reporter_(DisplayRefreshRatesChangedAtomReporter::Create()),
+      refresh_rates_reporter_queue_(),
       hdcp_on_hotplug_enabled_(Properties::EnableHdcpOnHotplug()) {
 }
 
@@ -102,13 +105,17 @@ DrmHwc::~DrmHwc() = default;
 
 /* Must be called after every display attach/detach cycle */
 void DrmHwc::FinalizeDisplayBinding() {
+  std::scoped_lock lock(displays_mutex_);
+
   if (displays_.count(kPrimaryDisplay) == 0) {
     /* Primary display MUST always exist */
     ALOGI("No pipelines available. Creating null-display for headless mode");
-    displays_[kPrimaryDisplay] = std::make_unique<
-        HwcDisplay>(kPrimaryDisplay, /* is_virtual */ false, this);
-    /* Initializes null-display */
-    displays_[kPrimaryDisplay]->SetPipeline({});
+
+    constexpr const bool kNotVirtual = false;
+    auto new_display = std::make_unique<HwcDisplay>(kPrimaryDisplay,
+                                                    kNotVirtual, this);
+    new_display->SetPipeline({});  // Initializes null-display
+    displays_.emplace(kPrimaryDisplay, std::move(new_display));
   }
 
   if (displays_[kPrimaryDisplay]->IsInHeadlessMode() &&
@@ -117,8 +124,8 @@ void DrmHwc::FinalizeDisplayBinding() {
     auto pipe = display_handles_.begin()->first;
     ALOGI("Primary display was disconnected, reattaching '%s' as new primary",
           pipe->connector->Get()->GetName().c_str());
-    UnbindDisplay(pipe);
-    BindDisplay(pipe);
+    UnbindDisplayLocked(pipe);
+    BindDisplayLocked(pipe);
   }
 
   for (auto handle : displays_for_removal_list_) {
@@ -151,6 +158,17 @@ void DrmHwc::FlushHotplugEvents() {
 }
 
 bool DrmHwc::BindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+  std::scoped_lock lock(displays_mutex_);
+  return BindDisplayLocked(pipeline);
+}
+
+bool DrmHwc::UnbindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+  std::scoped_lock lock(displays_mutex_);
+  return UnbindDisplayLocked(pipeline);
+}
+
+bool DrmHwc::BindDisplayLocked(
+    const std::shared_ptr<DrmDisplayPipeline> &pipeline) {
   if (display_handles_.count(pipeline) != 0) {
     ALOGE("%s, pipeline is already used by another display, FIXME!!!: %p",
           __func__, pipeline.get());
@@ -167,14 +185,15 @@ bool DrmHwc::BindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
   if (displays_.count(disp_handle) == 0) {
     auto disp = std::make_unique<HwcDisplay>(disp_handle,
                                              /* is_virtual */ false, this);
-    displays_[disp_handle] = std::move(disp);
+    displays_.emplace(disp_handle, std::move(disp));
   }
 
   ALOGI("Attaching pipeline '%s' to the display #%d%s",
         pipeline->connector->Get()->GetName().c_str(), (int)disp_handle,
         disp_handle == kPrimaryDisplay ? " (Primary)" : "");
 
-  if (!displays_[disp_handle]->SetPipeline(pipeline)) {
+  auto &display = *displays_[disp_handle];
+  if (!display.SetPipeline(pipeline)) {
     // Remove the uninitialized external HwcDisplay entry so it is not exposed
     // to SurfaceFlinger; kPrimaryDisplay is retained because SetPipeline()
     // falls back to headless mode on handle 0.
@@ -186,12 +205,13 @@ bool DrmHwc::BindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
   display_handles_[pipeline] = disp_handle;
   InvalidateMstHdcpType1CacheForPipeline(*pipeline);
 
-  RequestHdcpNegotiation(disp_handle);
+  MaybeStartHdcpOnHotplug(display);
 
   return true;
 }
 
-bool DrmHwc::UnbindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+bool DrmHwc::UnbindDisplayLocked(
+    const std::shared_ptr<DrmDisplayPipeline> &pipeline) {
   if (display_handles_.count(pipeline) == 0) {
     ALOGE("%s, can't find the display, pipeline: %p", __func__, pipeline.get());
     return false;
@@ -219,6 +239,13 @@ bool DrmHwc::UnbindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
 
 bool DrmHwc::ReplaceDisplay(std::shared_ptr<DrmDisplayPipeline> old_pipeline,
                             std::shared_ptr<DrmDisplayPipeline> new_pipeline) {
+  std::scoped_lock lock(displays_mutex_);
+  return ReplaceDisplayLocked(old_pipeline, new_pipeline);
+}
+
+bool DrmHwc::ReplaceDisplayLocked(
+    const std::shared_ptr<DrmDisplayPipeline> &old_pipeline,
+    const std::shared_ptr<DrmDisplayPipeline> &new_pipeline) {
   if (display_handles_.count(old_pipeline) == 0) {
     ALOGE("%s, can't find the display for old pipeline: %p", __func__,
           old_pipeline.get());
@@ -250,24 +277,27 @@ bool DrmHwc::ReplaceDisplay(std::shared_ptr<DrmDisplayPipeline> old_pipeline,
   InvalidateMstHdcpType1CacheForPipeline(*old_pipeline);
   InvalidateMstHdcpType1CacheForPipeline(*new_pipeline);
 
-  RequestHdcpNegotiation(handle);
+  MaybeStartHdcpOnHotplug(*displays_[handle]);
 
   return true;
 }
 
 void DrmHwc::NotifyDisplayLinkStatus(
     std::shared_ptr<DrmDisplayPipeline> pipeline) {
-  if (display_handles_.count(pipeline) == 0) {
+  std::scoped_lock lock(displays_mutex_);
+
+  const auto itr_handle = display_handles_.find(pipeline);
+  if (itr_handle == display_handles_.end()) {
     ALOGE("%s, can't find the display, pipeline: %p", __func__, pipeline.get());
     return;
   }
-  const DisplayHandle handle = display_handles_[pipeline];
-  auto *display = GetDisplay(handle);
+  const DisplayHandle handle = itr_handle->second;
+  auto *display = GetMutableDisplayLocked(handle);
   if (display != nullptr && !display->OnLinkTrainingFailed()) {
     ScheduleHotplugEvent(handle, DisplayStatus::kIncompatibleCable);
-    return;
+  } else {
+    ScheduleHotplugEvent(handle, DisplayStatus::kLinkTrainingFailed);
   }
-  ScheduleHotplugEvent(handle, DisplayStatus::kLinkTrainingFailed);
 }
 
 void DrmHwc::NotifyIncompatibleCable() {
@@ -276,11 +306,13 @@ void DrmHwc::NotifyIncompatibleCable() {
 
 void DrmHwc::NotifyDisplayConnected(
     std::shared_ptr<DrmDisplayPipeline> pipeline) {
+  std::scoped_lock lock(displays_mutex_);
+
   auto it = display_handles_.find(pipeline);
   if (it == display_handles_.end()) {
     return;
   }
-  auto *display = GetDisplay(it->second);
+  auto *display = GetMutableDisplayLocked(it->second);
   if (display != nullptr && !display->GetDisplayEnabled() &&
       display->HasStagedPowerModeOn()) {
     display->SetPowerMode(HwcDisplay::PowerMode::kOn);
@@ -289,13 +321,22 @@ void DrmHwc::NotifyDisplayConnected(
 
 void DrmHwc::NotifyHdcpTermination(
     std::shared_ptr<DrmDisplayPipeline> pipeline) {
-  if (display_handles_.count(pipeline) == 0) {
+  std::scoped_lock lock(displays_mutex_);
+
+  const auto itr_handle = display_handles_.find(pipeline);
+  if (itr_handle == display_handles_.end()) {
     ALOGE("%s, can't find the display, pipeline: %p", __func__, pipeline.get());
     return;
   }
 
-  auto handle = display_handles_[pipeline];
-  auto *display = GetDisplay(handle);
+  const auto handle = itr_handle->second;
+  const auto itr_display = displays_.find(handle);
+  if (itr_display == displays_.end()) {
+    ALOGE("%s, can't find the display, handle: %" PRIu64, __func__, handle);
+    return;
+  }
+
+  HwcDisplay *display = itr_display->second.get();
   if (display == nullptr) {
     ALOGE("%s, display is null for handle: %" PRIu64, __func__, handle);
     return;
@@ -308,18 +349,65 @@ void DrmHwc::NotifyHdcpTermination(
   }
 }
 
-void DrmHwc::RequestHdcpNegotiation(DisplayHandle display_handle) {
-  auto *display = GetDisplay(display_handle);
+void DrmHwc::QueueLogRefreshRateChanges() {
+  refresh_rates_reporter_queue_.Add([this]() { LogRefreshRateChanges(); });
+}
+
+DrmHwc::StartHdcpResult DrmHwc::StartHdcp(DisplayHandle display_handle) {
+  std::scoped_lock lock(resource_manager_.GetMainLock());
+  std::scoped_lock display_lock(displays_mutex_);
+
+  HwcDisplay *display = GetMutableDisplayLocked(display_handle);
   if (display == nullptr) {
-    ALOGE("%s, display is null for handle: %" PRIu64, __func__, display_handle);
-    return;
+    return StartHdcpResult::kDisplayNotFound;
   }
 
-  const auto &pipeline = display->GetPipe();
+  PrepareExplicitHdcpStart(display_handle);
+
+  bool success = display->StartHdcp();
+  if (!success) {
+    return StartHdcpResult::kNotSupported;
+  }
+
+  /* Request to start HDCP on MST displays should be propagated to all other
+   * MST displays as well.
+   */
+  auto *connector = display->GetPipe().connector
+                        ? display->GetPipe().connector->Get()
+                        : nullptr;
+  if (connector != nullptr && connector->IsMst()) {
+    auto base_id = connector->GetPhysicalPortBaseId();
+    if (base_id.has_value()) {
+      for (const auto &[other_handle, other_display] : displays_) {
+        if (other_display && other_display.get() != display) {
+          auto *other_connector = other_display->GetPipe().connector
+                                      ? other_display->GetPipe()
+                                            .connector->Get()
+                                      : nullptr;
+          if (other_connector != nullptr && other_connector->IsConnected() &&
+              other_connector->IsMst()) {
+            auto other_base_id = other_connector->GetPhysicalPortBaseId();
+            if (other_base_id.has_value() && other_base_id == base_id) {
+              ALOGI("Propagating HDCP start to MST display with handle: %d",
+                    static_cast<int>(other_handle));
+              PrepareExplicitHdcpStart(other_handle);
+              success &= other_display->StartHdcp();
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return success ? StartHdcpResult::kSuccess : StartHdcpResult::kNotSupported;
+}
+
+void DrmHwc::MaybeStartHdcpOnHotplug(HwcDisplay &display) const {
   if (!hdcp_on_hotplug_enabled_) {
     return;
   }
 
+  const auto &pipeline = display.GetPipe();
   if (pipeline.connector && pipeline.connector->Get() != nullptr &&
       (pipeline.connector->Get()->IsInternal() ||
        pipeline.connector->Get()->IsMst())) {
@@ -327,15 +415,15 @@ void DrmHwc::RequestHdcpNegotiation(DisplayHandle display_handle) {
         "%s, skipping default HDCP enabling for internal or MST display "
         "handle: "
         "%" PRIu64,
-        __func__, display_handle);
+        __func__, display.GetHandle());
     return;
   }
 
-  if (!display->StartHdcp()) {
+  if (!display.StartHdcp()) {
     ALOGI(
         "%s, StartHdcp() requested by default not supported for display: "
         "%" PRIu64,
-        __func__, display_handle);
+        __func__, display.GetHandle());
   }
 }
 
@@ -382,17 +470,22 @@ void DrmHwc::DetachClient(bool had_callback) {
   needs_hdcp_replay_ = false;
 
   std::vector<DisplayHandle> virtual_handles;
-  for (const auto &[handle, display] : displays_) {
-    if (display->GetDisplayType() == HwcDisplay::DisplayType::kVirtual) {
-      virtual_handles.push_back(handle);
+  {
+    std::scoped_lock lock(displays_mutex_);
+    for (const auto &[handle, display] : displays_) {
+      if (display->GetDisplayType() == HwcDisplay::DisplayType::kVirtual) {
+        virtual_handles.push_back(handle);
+      }
     }
   }
   for (DisplayHandle handle : virtual_handles) {
     DestroyVirtualDisplay(handle);
   }
-
-  for (auto &[_, display] : displays_) {
-    display->ResetClientState(!IsHotplugHdcpDisplay(*display));
+  {
+    std::scoped_lock lock(displays_mutex_);
+    for (auto &[_, display] : displays_) {
+      display->ResetClientState(!IsHotplugHdcpDisplay(*display));
+    }
   }
 }
 
@@ -409,6 +502,9 @@ bool DrmHwc::AttachClient() {
     return true;
   }
   needs_hdcp_replay_ = true;
+
+  std::scoped_lock lock(displays_mutex_);
+
   std::vector<DisplayHandle> connected_handles;
   for (const auto &[handle, display] : displays_) {
     if (display->GetDisplayType() != HwcDisplay::DisplayType::kVirtual &&
@@ -433,6 +529,8 @@ void DrmHwc::ReplayHotplugHdcpStatus() {
       return;
     }
     needs_hdcp_replay_ = false;
+
+    std::scoped_lock display_lock(displays_mutex_);
     for (const auto &[handle, display] : displays_) {
       if (!IsHotplugHdcpDisplay(*display) ||
           display->GetHdcpController() == nullptr) {
@@ -463,39 +561,49 @@ std::optional<DisplayHandle> DrmHwc::CreateVirtualDisplay(uint32_t width,
   if (!virtual_pipeline)
     return std::nullopt;
 
-  DisplayHandle new_display_handle = ++last_display_handle_;
-  auto disp = std::make_unique<HwcDisplay>(new_display_handle,
-                                           /* is_virtual */ true, this);
+  // Note: IILE
+  const DisplayHandle new_display_handle = [this]() {
+    std::scoped_lock lock(displays_mutex_);
+    return ++last_display_handle_;
+  }();
 
+  constexpr const bool kIsVirtual = true;
+  auto disp = std::make_unique<HwcDisplay>(new_display_handle, kIsVirtual,
+                                           this);
   disp->SetVirtualDisplayResolution(width, height);
   disp->SetPipeline(virtual_pipeline);
-  displays_[new_display_handle] = std::move(disp);
+  {
+    std::scoped_lock lock(displays_mutex_);
+    displays_.emplace(new_display_handle, std::move(disp));
+  }
   return new_display_handle;
 }
 
 bool DrmHwc::DestroyVirtualDisplay(DisplayHandle display) {
   ALOGI("Destroying virtual display %" PRIu64, display);
 
-  if (displays_.count(display) == 0) {
+  std::scoped_lock lock(displays_mutex_);
+
+  const auto itr = displays_.find(display);
+  if (itr == displays_.end()) {
     ALOGE("Trying to destroy non-existent display %" PRIu64, display);
     return false;
   }
-
-  if (displays_[display]->GetDisplayType() !=
-      HwcDisplay::DisplayType::kVirtual) {
+  if (itr->second->GetDisplayType() != HwcDisplay::DisplayType::kVirtual) {
     ALOGE("Trying to destroy non-virtual display %" PRIu64, display);
     return false;
   }
 
-  displays_[display]->SetPipeline({});
-  displays_.erase(display);
+  itr->second->SetPipeline({});
+  displays_.erase(itr);
   return true;
 }
 
 auto DrmHwc::PullCompositionStats()
     -> std::map<CompositionAttributes, CompositionStats> {
-  std::scoped_lock lock(resource_manager_.GetMainLock());
   std::map<CompositionAttributes, CompositionStats> stats;
+
+  AnnotatedSharedScopedLock lock(displays_mutex_);
   for (const auto &[display_handle, display] : displays_) {
     stats.insert(display->comp_stats().begin(), display->comp_stats().end());
   }
@@ -503,8 +611,10 @@ auto DrmHwc::PullCompositionStats()
 }
 
 auto DrmHwc::PullActiveDisplayCounts() -> ActiveDisplayCounts {
-  std::scoped_lock lock(resource_manager_.GetMainLock());
   ActiveDisplayCounts counts;
+
+  std::scoped_lock lock(resource_manager_.GetMainLock());
+  AnnotatedSharedScopedLock display_lock(displays_mutex_);
   for (const auto &[_, display] : displays_) {
     if (!display->GetDisplayEnabled()) {
       continue;
@@ -549,8 +659,9 @@ std::string DrmHwc::DumpState() {
 
   {
     std::scoped_lock lock(resource_manager_.GetMainLock());
+    AnnotatedSharedScopedLock display_lock(displays_mutex_);
     for (const auto &[display_handle, display_stats] : total_stats) {
-      const auto *display = GetDisplay(display_handle);
+      const auto *display = GetConstDisplayLocked(display_handle);
       ALOGE_IF(display == nullptr, "Display %" PRIu64 " not found",
                display_handle);
       if (display != nullptr) {
@@ -577,7 +688,39 @@ uint32_t DrmHwc::GetMaxVirtualDisplayCount() {
   return writeback_count;
 }
 
+auto DrmHwc::GetConstDisplay(DisplayHandle display_handle) const
+    -> std::optional<ConstDisplay> {
+  std::shared_lock lock(displays_mutex_);
+  SharedScopedLockAssertion lock_assertion(displays_mutex_);
+
+  if (const auto *display = GetConstDisplayLocked(display_handle))
+    return std::make_optional<ConstDisplay>(*display, std::move(lock));
+  return std::nullopt;
+}
+
+auto DrmHwc::GetMutableDisplay(DisplayHandle display_handle)
+    -> std::optional<MutableDisplay> {
+  std::unique_lock lock(displays_mutex_);
+  UniqueScopedLockAssertion lock_assertion(displays_mutex_);
+
+  if (auto *display = GetMutableDisplayLocked(display_handle))
+    return std::make_optional<MutableDisplay>(*display, std::move(lock));
+  return std::nullopt;
+}
+
+std::vector<DisplayHandle> DrmHwc::GetDisplayHandles() const {
+  std::vector<DisplayHandle> display_handles;
+  AnnotatedSharedScopedLock lock(displays_mutex_);
+  display_handles.reserve(displays_.size());
+  for (const auto &[handle, _] : displays_) {
+    display_handles.push_back(handle);
+  }
+  return display_handles;
+}
+
 void DrmHwc::DeinitDisplays() {
+  std::scoped_lock lock(displays_mutex_);
+
   boot_animation_display_ = nullptr;
   displays_.clear();
   display_handles_.clear();
@@ -590,11 +733,15 @@ void DrmHwc::DeinitDisplays() {
 
 void DrmHwc::LogRefreshRateChanges() {
   std::vector<int32_t> refresh_rates;
-  refresh_rates.reserve(displays_.size());
-  for (const auto &[_, display] : displays_) {
-    if (const HwcDisplayConfig *config = display->GetCurrentConfig(); config) {
-      refresh_rates.push_back(
-          static_cast<int32_t>(lround(config->mode.GetVRefresh())));
+  {
+    AnnotatedSharedScopedLock lock(displays_mutex_);
+
+    refresh_rates.reserve(displays_.size());
+    for (const auto &[_, display] : displays_) {
+      if (const HwcDisplayConfig *config = display->GetCurrentConfig()) {
+        refresh_rates.push_back(
+            static_cast<int32_t>(lround(config->mode.GetVRefresh())));
+      }
     }
   }
 
@@ -604,12 +751,15 @@ void DrmHwc::LogRefreshRateChanges() {
 
 HwcDisplay::ConfigError DrmHwc::SetActiveConfigs(
     const std::vector<DesiredDisplayConfig> &desired_configs) {
+  std::scoped_lock lock(displays_mutex_);
+
   if (desired_configs.empty()) {
     return HwcDisplay::ConfigError::kBadConfig;
   }
 
   for (const auto &desired_config : desired_configs) {
-    HwcDisplay *display = GetDisplay(desired_config.display_id);
+    const HwcDisplay *display = GetConstDisplayLocked(
+        desired_config.display_id);
     if (display == nullptr) {
       return HwcDisplay::ConfigError::kBadDisplay;
     }
@@ -629,7 +779,8 @@ HwcDisplay::ConfigError DrmHwc::SetActiveConfigs(
   // for now to avoid janking and "stealing" the non-blocking commit, if we can
   // do a seamless modeset we only queue it.
   if (desired_configs.size() == 1) {
-    HwcDisplay *first_display = GetDisplay(desired_configs[0].display_id);
+    HwcDisplay *first_display = GetMutableDisplayLocked(
+        desired_configs[0].display_id);
     if (!first_display->IsInHeadlessMode()) {
       QueuedConfigTiming unused_timing{};
       HwcDisplay::ConfigError
@@ -654,7 +805,7 @@ HwcDisplay::ConfigError DrmHwc::SetActiveConfigs(
   std::vector<std::pair<HwcDisplay *, ConfigId>> staged_only_configs;
 
   for (const auto &desired_config : desired_configs) {
-    HwcDisplay *display = GetDisplay(desired_config.display_id);
+    HwcDisplay *display = GetMutableDisplayLocked(desired_config.display_id);
     // Headless displays and powered-off / deferred displays must not be added
     // to the KMS modeset commit batch; stage their requested config in memory
     // only after any active displays in the batch commit successfully.
@@ -695,7 +846,7 @@ HwcDisplay::ConfigError DrmHwc::SetActiveConfigs(
       }
       committed_displays[i]->ApplyCommitChanges(commit_args[i].second);
     }
-    LogRefreshRateChanges();
+    QueueLogRefreshRateChanges();
   }
 
   for (const auto &[display, config_id] : staged_only_configs) {
@@ -806,14 +957,17 @@ void DrmHwc::StartEarlyBootAnimation() {
       IsEarlyBootAnimationActive()) {
     return;
   }
-  auto *primary_display = GetDisplay(kPrimaryDisplay);
-  if (!boot_animation_ || boot_animation_display_ != primary_display) {
-    if (!InitEarlyBootAnimation(primary_display)) {
-      ALOGW(
-          "EarlyBootAnimation: Failed to initialize boot animation on primary "
-          "display, skipping");
-      Properties::SetEarlyBootAnimationCompleted(true);
-      return;
+  {
+    std::scoped_lock lock(displays_mutex_);
+    auto *primary_display = GetMutableDisplayLocked(kPrimaryDisplay);
+    if (!boot_animation_ || boot_animation_display_ != primary_display) {
+      if (!InitEarlyBootAnimation(primary_display)) {
+        ALOGW(
+            "EarlyBootAnimation: Failed to initialize boot animation on "
+            "primary display, skipping");
+        Properties::SetEarlyBootAnimationCompleted(true);
+        return;
+      }
     }
   }
   // Clear boot_animation_display_ once Start() is invoked so a subsequent

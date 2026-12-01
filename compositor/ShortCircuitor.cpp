@@ -129,6 +129,10 @@ bool ShortCircuitor::Check(
       CompareVectors(last_request.GetAlphas(), current_request.GetAlphas(),
                      cursor_excl_length) &&
 
+      // Opaqueness must be identitcal
+      CompareVectors(last_request.GetOpaqueness(),
+                     current_request.GetOpaqueness(), last_layers.size()) &&
+
       // Check if the cursor plane can still be used, if previously being used.
       (!cursor_idx ||
        CanContinueUsingCursorPlane(last_display, last_layers.back(),

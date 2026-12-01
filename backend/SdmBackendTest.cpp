@@ -305,9 +305,13 @@ struct SdmBackendTest : public ::testing::Test {
 
   void SetUp() override {
     ASSERT_NE(hwc, nullptr);
-    std::scoped_lock lock(hwc->GetResMan().GetMainLock());
-    primary_display = hwc->GetDisplay(kPrimaryDisplay);
-    ASSERT_NE(primary_display, nullptr);
+    auto get_display_result = hwc->GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    // TODO: GoogleTest wraps argument passed to ASSERT_* inside a helper type,
+    //       which makes it diffcult for clang-tidy to follow. Create a helper
+    //       macro to avoid this.
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    primary_display = &get_display_result->Get();
     ASSERT_FALSE(primary_display->IsInHeadlessMode());
 
     primary_display->SetColorMode(ColorMode::kNative,
