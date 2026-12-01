@@ -1647,6 +1647,38 @@ TEST(GenericLayerMapperCompositionPlannerTest,
   EXPECT_EQ(composition.flatten_reason,
             CompositionPlanner::FlattenReason::kValidateFailed);
 }
+
+TEST(GenericLayerMapperCompositionPlannerTest,
+     DisplayDecorationLayerForcedToClientComposition) {
+  GenericLayerMapperCompositionPlanner planner;
+  MockCompositorDisplay mock_display;
+
+  HwcLayer decor_layer = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 0, .top = 0, .right = 1920, .bottom = 1080},
+                  /*z_order=*/0, CompositionType::kDisplayDecoration);
+
+  EXPECT_CALL(mock_display, GetOrderLayersByZPos())
+      .WillOnce(Return(std::vector<const HwcLayer*>{&decor_layer}));
+  EXPECT_CALL(mock_display, GetLastPresentedComposition())
+      .WillRepeatedly(ReturnRefOfCopy(PresentedCompositionCache()));
+  EXPECT_CALL(mock_display, GetFlatCon()).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(mock_display, CtmByGpu()).WillRepeatedly(Return(false));
+  EXPECT_CALL(mock_display, ForcedScalingWithGpu())
+      .WillRepeatedly(Return(false));
+  EXPECT_CALL(mock_display, GetNumAvailablePlanes()).WillRepeatedly(Return(4));
+  EXPECT_CALL(mock_display, GetCursorPlane()).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(mock_display, GetColorTransformMatrix())
+      .WillRepeatedly(Return(kIdentityCtm));
+  EXPECT_CALL(mock_display, TestComposition(_))
+      .WillRepeatedly(Return(CommitStatus::Success()));
+
+  auto [composition, short_circuited] = planner.ValidateDisplay(&mock_display);
+  EXPECT_FALSE(short_circuited);
+  EXPECT_EQ(composition.composition_types,
+            (CompositionPlanner::CompositionTypeMap{
+                {&decor_layer, CompositionType::kClient}}));
+}
 }  // namespace android::drm_hwcomposer
 
 // NOLINTEND(readability-magic-numbers)

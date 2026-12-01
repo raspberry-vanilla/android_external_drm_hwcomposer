@@ -327,6 +327,39 @@ TEST(LeftoverLayerMapperTest, LayerCaching) {
                                 Field(&LayerMapping::composition_type,
                                       CompositionType::kCursor))));
 }
+
+TEST(LeftoverLayerMapperTest,
+     DisplayDecorationPreventsLeftoverDeviceConversion) {
+  LeftoverLayerMapper mapper;
+
+  MockCompositorDisplay mock_display;
+  HwcLayer layer = CompositorTestUtils::CreateLayer(&mock_display,
+                                                    IRect{.left = 0,
+                                                          .top = 0,
+                                                          .right = 1920,
+                                                          .bottom = 1080},
+                                                    /*z_order=*/0,
+                                                    CompositionType::kDevice);
+  HwcLayer decor = CompositorTestUtils::
+      CreateLayer(&mock_display,
+                  IRect{.left = 0, .top = 0, .right = 1920, .bottom = 1080},
+                  /*z_order=*/1, CompositionType::kDisplayDecoration);
+
+  std::vector<LayerMapping> mappings = {{&layer, CompositionType::kInvalid},
+                                        {&decor,
+                                         CompositionType::kDisplayDecoration}};
+
+  std::vector<LayerMapping> result = mapper.AssignLayers(mappings,
+                                                         &TrueValidator);
+
+  EXPECT_THAT(result,
+              ElementsAre(AllOf(Field(&LayerMapping::layer, &layer),
+                                Field(&LayerMapping::composition_type,
+                                      CompositionType::kInvalid)),
+                          AllOf(Field(&LayerMapping::layer, &decor),
+                                Field(&LayerMapping::composition_type,
+                                      CompositionType::kDisplayDecoration))));
+}
 }  // namespace android::drm_hwcomposer
 
 // NOLINTEND(readability-magic-numbers)

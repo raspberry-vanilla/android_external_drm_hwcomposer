@@ -30,6 +30,7 @@ enum class BufferFormat : int32_t {
   kRgba8888,
   kRgbaFp16,
   kRgba1010102,
+  kR8,
 };
 
 enum class BufferColorEncoding : int32_t {

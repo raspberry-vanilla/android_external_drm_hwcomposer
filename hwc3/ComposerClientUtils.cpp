@@ -16,6 +16,7 @@
 
 #include "ComposerClientUtils.h"
 
+#include <aidl/android/hardware/graphics/common/AlphaInterpretation.h>
 #include <aidl/android/hardware/graphics/common/BlendMode.h>
 #include <aidl/android/hardware/graphics/common/Dataspace.h>
 #include <aidl/android/hardware/graphics/common/FRect.h>
@@ -256,7 +257,8 @@ std::optional<int64_t> AidlToPresentTimeNs(
 }
 
 bool IsSupportedCompositionType(
-    const std::optional<ParcelableComposition> composition) {
+    const HwcDisplay& display,
+    const std::optional<ParcelableComposition>& composition) {
   if (!composition) {
     return true;
   }
@@ -267,10 +269,11 @@ bool IsSupportedCompositionType(
     case Composition::SOLID_COLOR:
     case Composition::CURSOR:
       return true;
+    case Composition::DISPLAY_DECORATION:
+      return display.GetDisplayDecorationSupport().has_value();
 
     // Unsupported composition types. Set an error for the current
     // DisplayCommand and return.
-    case Composition::DISPLAY_DECORATION:
     case Composition::SIDEBAND:
     case Composition::REFRESH_RATE_INDICATOR:
       return false;
@@ -331,15 +334,37 @@ std::optional<CompositionType> AidlToCompositionType(
       return CompositionType::kSolidColor;
     case Composition::CURSOR:
       return CompositionType::kCursor;
+    case Composition::DISPLAY_DECORATION:
+      return CompositionType::kDisplayDecoration;
 
     // Unsupported composition types.
-    case Composition::DISPLAY_DECORATION:
     case Composition::SIDEBAND:
     case Composition::REFRESH_RATE_INDICATOR:
       ALOGE("Unsupported composition type: %s",
             toString(composition->composition).c_str());
       return std::nullopt;
   }
+}
+
+Composition ToAidlComposition(CompositionType composition_type) {
+  switch (composition_type) {
+    case CompositionType::kInvalid:
+      return Composition::INVALID;
+    case CompositionType::kClient:
+    // Occluded layers are exposed as client composited to SurfaceFlinger, but
+    // dropped by drmhwc before committing.
+    case CompositionType::kDeviceOccluded:
+      return Composition::CLIENT;
+    case CompositionType::kDevice:
+      return Composition::DEVICE;
+    case CompositionType::kSolidColor:
+      return Composition::SOLID_COLOR;
+    case CompositionType::kCursor:
+      return Composition::CURSOR;
+    case CompositionType::kDisplayDecoration:
+      return Composition::DISPLAY_DECORATION;
+  }
+  return Composition::INVALID;
 }
 
 std::optional<IRect> AidlToIRect(const std::optional<common::Rect>& rect) {
@@ -477,7 +502,7 @@ void DispatchLayerCommand(DrmHwc& hwc, int64_t display_handle,
 
   // If the requested composition type is not supported, the HWC should return
   // an error and not process any further commands.
-  if (!IsSupportedCompositionType(command.composition)) {
+  if (!IsSupportedCompositionType(*display, command.composition)) {
     cmd_result_writer.AddError(hwc3::Error::kUnsupported);
     return;
   }
@@ -818,15 +843,8 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
     auto [changed_layers,
           punch_out_layers] = display->ValidateStagedComposition();
     for (auto [layer_id, composition_type] : changed_layers) {
-      // Occluded layers are exposed as client composited to
-      // SurfaceFlinger, but dropped by drmhwc before committing.
-      if (composition_type == CompositionType::kDeviceOccluded) {
-        composition_type = CompositionType::kClient;
-      }
-
       changes.AddLayerCompositionChange(command.display, layer_id,
-                                        static_cast<Composition>(
-                                            composition_type));
+                                        ToAidlComposition(composition_type));
     }
     for (auto layer_id : punch_out_layers) {
       changes.AddLayerClearRequest(command.display, layer_id);
@@ -928,6 +946,8 @@ auto ToPixelFormat(::android::drm_hwcomposer::BufferFormat format)
       return common::PixelFormat::RGBA_FP16;
     case ::android::drm_hwcomposer::BufferFormat::kRgba1010102:
       return common::PixelFormat::RGBA_1010102;
+    case ::android::drm_hwcomposer::BufferFormat::kR8:
+      return common::PixelFormat::R_8;
     case ::android::drm_hwcomposer::BufferFormat::kUndefined:
     default:
       ALOGW("Unsupported buffer format: %u, using RGBA_8888 instead.",
@@ -952,6 +972,19 @@ auto ToDataspace(::android::drm_hwcomposer::HwcColorspace colorspace)
   ALOGW("Unsupported colorspace: %d, using SRGB instead.",
         static_cast<int32_t>(colorspace));
   return common::Dataspace::SRGB;
+}
+
+auto ToAlphaInterpretation(::android::drm_hwcomposer::AlphaInterpretation alpha)
+    -> common::AlphaInterpretation {
+  switch (alpha) {
+    case ::android::drm_hwcomposer::AlphaInterpretation::kCoverage:
+      return common::AlphaInterpretation::COVERAGE;
+    case ::android::drm_hwcomposer::AlphaInterpretation::kMask:
+      return common::AlphaInterpretation::MASK;
+  }
+  ALOGW("Unsupported alpha interpretation: %d, using COVERAGE instead.",
+        static_cast<int32_t>(alpha));
+  return common::AlphaInterpretation::COVERAGE;
 }
 
 }  // namespace aidl::android::hardware::graphics::composer3::impl

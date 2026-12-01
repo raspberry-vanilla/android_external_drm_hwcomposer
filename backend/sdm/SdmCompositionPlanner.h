@@ -33,6 +33,7 @@ namespace android::drm_hwcomposer {
 enum class CompositionType;
 class HwcWriteback;
 struct LayerData;
+class PrimeFdsSharedBase;
 
 // CompositionPlanner implementation that interfaces with SDM.
 // The HwcLayer and LayerData properties are plumbed down to SDM using
@@ -52,12 +53,19 @@ class SdmCompositionPlanner : public CompositionPlanner {
  private:
   using SDMLayerId = int64_t;
 
+  struct SdmLayerState {
+    SDMLayerId id = 0;
+    std::weak_ptr<PrimeFdsSharedBase> last_buffer;
+  };
+
   void UpdateLayerMapping(const ICompositorDisplay& display);
   void UpdateReadbackBuffer(const ICompositorDisplay& display);
   void UpdateLayer(const HwcLayer* hwc_layer, CompositionType composition_type,
                    uint32_t z_order);
 
-  void UpdateLayerBuffer(SDMLayerId sdm_layer_id, const LayerData& layer_data);
+  void UpdateLayerBuffer(SdmLayerState& layer_state,
+                         CompositionType composition_type,
+                         const LayerData& layer_data);
   void UpdateLayerBlendMode(SDMLayerId sdm_layer_id,
                             const LayerData& layer_data);
   void UpdateLayerDisplayFrame(SDMLayerId sdm_layer_id,
@@ -76,11 +84,13 @@ class SdmCompositionPlanner : public CompositionPlanner {
                             const LayerData& layer_data);
   void UpdateLayerBrightness(SDMLayerId sdm_layer_id,
                              const LayerData& layer_data);
+  void UpdateLayerSurfaceDamage(SDMLayerId sdm_layer_id,
+                                const LayerData& layer_data);
 
   const HwcLayer* GetHwcLayer(SDMLayerId sdm_layer_id) const;
 
   uint64_t sdm_display_id_;
-  std::map<const HwcLayer*, SDMLayerId> layer_mappings_;
+  std::map<const HwcLayer*, SdmLayerState> layer_mappings_;
 
   sdm::SDMDisplayLayerBuilderIntf* layer_intf_;
   sdm::SDMDisplayDrawCycleIntf* draw_cycle_intf_;

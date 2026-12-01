@@ -20,6 +20,7 @@
 
 #include <aidl/android/hardware/drm/HdcpLevel.h>
 #include <aidl/android/hardware/graphics/common/Dataspace.h>
+#include <aidl/android/hardware/graphics/common/DisplayDecorationSupport.h>
 #include <aidl/android/hardware/graphics/common/HdrConversionStrategy.h>
 #include <aidl/android/hardware/graphics/common/Transform.h>
 #include <aidl/android/hardware/graphics/composer3/BnComposerClient.h>
@@ -714,10 +715,27 @@ ndk::ScopedAStatus ComposerClient::getSupportedContentTypes(
 }
 
 ndk::ScopedAStatus ComposerClient::getDisplayDecorationSupport(
-    int64_t /*display_handle*/,
-    std::optional<common::DisplayDecorationSupport>* /*support_struct*/) {
+    int64_t display_handle,
+    std::optional<common::DisplayDecorationSupport>* support_struct) {
   DEBUG_FUNC();
-  return ToBinderStatus(hwc3::Error::kUnsupported);
+  std::scoped_lock lock(hwc_->GetResMan().GetMainLock());
+  const HwcDisplay* display = GetDisplay(display_handle);
+  if (display == nullptr) {
+    return ToBinderStatus(hwc3::Error::kBadDisplay);
+  }
+
+  const auto decor_support = display->GetDisplayDecorationSupport();
+  if (!decor_support) {
+    support_struct->reset();
+    return ToBinderStatus(hwc3::Error::kUnsupported);
+  }
+
+  *support_struct = common::DisplayDecorationSupport{
+      .format = ToPixelFormat(decor_support->format),
+      .alphaInterpretation = ToAlphaInterpretation(
+          decor_support->alpha_interpretation),
+  };
+  return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus ComposerClient::registerCallback(

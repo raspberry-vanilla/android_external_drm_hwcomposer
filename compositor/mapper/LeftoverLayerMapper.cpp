@@ -44,8 +44,10 @@ std::vector<LayerMapping> LeftoverLayerMapper::AssignLayers(
       case CompositionType::kCursor:
         continue;
       case CompositionType::kClient:
-      // Solid color is not supported right now, assume client composition.
+      // Solid color and display decoration are not supported on generic KMS
+      // planes, assume client composition.
       case CompositionType::kSolidColor:
+      case CompositionType::kDisplayDecoration:
         // Non-device-composited layer detected, no leftover layer cleanup
         // necessary as client composition is going to happen anyways.
         return layers;

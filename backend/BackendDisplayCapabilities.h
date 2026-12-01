@@ -66,6 +66,12 @@ class BackendDisplayCapabilities {
     return std::nullopt;
   }
 
+  // Returns backend-specific display decoration support when supported.
+  virtual std::optional<DisplayDecorationSupport> GetDisplayDecorationSupport()
+      const {
+    return std::nullopt;
+  }
+
   virtual ~BackendDisplayCapabilities() = 0;
 };
 

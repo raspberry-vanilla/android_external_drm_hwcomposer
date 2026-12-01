@@ -120,6 +120,22 @@ struct WritebackAttributes {
   HwcColorspace colorspace;
 };
 
+// Specifies how single-channel alpha values in a display decoration buffer are
+// interpreted by hardware.
+enum class AlphaInterpretation : int32_t {
+  // Alpha represents pixel coverage: 0 renders black (masked out), max shows
+  // the content underneath, and intermediate values blend with black.
+  kCoverage,
+  // Alpha represents a mask (inverse of coverage): 0 shows the content
+  // underneath, max renders black, and intermediate values blend with black.
+  kMask,
+};
+
+struct DisplayDecorationSupport {
+  BufferFormat format;
+  AlphaInterpretation alpha_interpretation;
+};
+
 /**
  * Display panel orientation property values.
  */

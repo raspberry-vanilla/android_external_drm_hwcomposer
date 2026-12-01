@@ -57,6 +57,9 @@ class SDMDisplaySettingsIntf {
   virtual DisplayError SetReadbackBuffer(
       uint64_t disp_id, void *buffer,
       const std::shared_ptr<Fence> &acquire_fence) = 0;
+  virtual DisplayError getDisplayDecorationSupport(Display display,
+                                                   uint32_t *format,
+                                                   uint32_t *alpha) = 0;
 };
 
 }  // namespace sdm
