@@ -87,12 +87,30 @@ function safe_adb() {
   start_time=$(date +%s)
 
   while true; do
+    local fail_detail=""
     if [ "${1:-}" = "root" ]; then
-      local root_out
-      root_out=$(adb root 2>&1)
-      if [ $? -eq 0 ] || [[ "$root_out" =~ "already running as root" ]]; then
-        adb wait-for-device
-        return 0
+      local root_out=""
+      local root_rc=0
+      root_out=$(adb root 2>&1) || root_rc=$?
+      root_out=$(printf '%s' "$root_out" | tr '\r\n\t' '   ' | tr -s ' ' | sed -e 's/^ //; s/ $//')
+      if [ "$root_rc" -eq 0 ] || [[ "$root_out" =~ "already running as root" ]]; then
+        local wait_now wait_rem wait_rc=0
+        wait_now=$(date +%s)
+        wait_rem=$(( timeout - (wait_now - start_time) ))
+        if (( wait_rem > 0 )); then
+          timeout "${wait_rem}" adb wait-for-device || wait_rc=$?
+          if [ "$wait_rc" -eq 0 ]; then
+            return 0
+          elif [ "$wait_rc" -eq 124 ]; then
+            fail_detail=" (wait-for-device timed out)"
+          else
+            fail_detail=" (wait-for-device exited ${wait_rc})"
+          fi
+        else
+          fail_detail=" (timeout exceeded before wait-for-device)"
+        fi
+      elif [ -n "$root_out" ]; then
+        fail_detail=" (${root_out})"
       fi
     else
       if adb "$@"; then
@@ -103,13 +121,18 @@ function safe_adb() {
     local current_time
     current_time=$(date +%s)
     if (( current_time - start_time >= timeout )); then
-      echo "ERROR: 'adb $*' failed after ${timeout}s" >&2
+      echo "ERROR: 'adb $*' failed${fail_detail} after ${timeout}s" >&2
       return 1
     fi
 
-    echo "WARNING: 'adb $*' failed, retrying in ${delay}s (elapsed: $((current_time - start_time))s / ${timeout}s)..." >&2
+    echo "WARNING: 'adb $*' failed${fail_detail}, retrying in ${delay}s (elapsed: $((current_time - start_time))s / ${timeout}s)..." >&2
     sleep "$delay"
-    adb wait-for-device || true
+    local retry_now retry_rem
+    retry_now=$(date +%s)
+    retry_rem=$(( timeout - (retry_now - start_time) ))
+    if (( retry_rem > 0 )); then
+      timeout "${retry_rem}" adb wait-for-device || true
+    fi
   done
 }
 
