@@ -942,8 +942,38 @@ void HwcDisplay::ClearStagedModeConfig() {
   }
 }
 
-HwcDisplay::ConfigError HwcDisplay::FindBestFallbackMode(
-    ConfigId failed_initial_id) {
+HwcDisplay::ConfigError HwcDisplay::SetBestInitialMode(
+    const std::optional<HwcDisplayConfig> &prev_config) {
+  ConfigId initial_config_id = configs_.preferred_config_id;
+  if (prev_config.has_value()) {
+    for (const auto &[id, cfg] : configs_.hwc_configs) {
+      if (cfg.IsSimilar(*prev_config)) {
+        initial_config_id = id;
+        break;
+      }
+    }
+  }
+
+  if (SetConfig(initial_config_id) == HwcDisplay::ConfigError::kNone) {
+    return HwcDisplay::ConfigError::kNone;
+  }
+
+  if (initial_config_id != configs_.preferred_config_id) {
+    ALOGW(
+        "Failed to set initial config %d during Init on display %d; "
+        "trying preferred config.",
+        initial_config_id, static_cast<int>(handle_));
+    if (SetConfig(configs_.preferred_config_id) ==
+        HwcDisplay::ConfigError::kNone) {
+      return HwcDisplay::ConfigError::kNone;
+    }
+  }
+
+  ALOGW(
+      "Failed to set preferred config %d during Init on display %d; "
+      "trying fallback modes.",
+      configs_.preferred_config_id, static_cast<int>(handle_));
+
   const auto pref_it = configs_.hwc_configs.find(configs_.preferred_config_id);
   const OutputType preferred_output_type = pref_it != configs_.hwc_configs.end()
                                                ? pref_it->second.output_type
@@ -959,7 +989,7 @@ HwcDisplay::ConfigError HwcDisplay::FindBestFallbackMode(
   candidate_ids.reserve(configs_.hwc_configs.size());
   for (const auto &entry : configs_.hwc_configs) {
     const ConfigId id = entry.first;
-    if (id != failed_initial_id && id != configs_.preferred_config_id) {
+    if (id != initial_config_id && id != configs_.preferred_config_id) {
       candidate_ids.push_back(id);
     }
   }
@@ -1628,45 +1658,12 @@ bool HwcDisplay::Init() {
 
   SetColorMode(GetDefaultColorMode(), ui::RenderIntent::COLORIMETRIC);
 
-  ConfigId initial_config_id = configs_.preferred_config_id;
-  if (prev_config.has_value()) {
-    constexpr float kRefreshRateEpsilon = 0.5F;
-    for (const auto &[id, cfg] : configs_.hwc_configs) {
-      if (cfg.mode.GetRawMode().hdisplay ==
-              prev_config->mode.GetRawMode().hdisplay &&
-          cfg.mode.GetRawMode().vdisplay ==
-              prev_config->mode.GetRawMode().vdisplay &&
-          std::abs(cfg.mode.GetVRefresh() - prev_config->mode.GetVRefresh()) <
-              kRefreshRateEpsilon &&
-          cfg.output_type == prev_config->output_type) {
-        initial_config_id = id;
-        break;
-      }
-    }
-  }
-
-  auto set_config_err = SetConfig(initial_config_id);
-  if (set_config_err != HwcDisplay::ConfigError::kNone &&
-      initial_config_id != configs_.preferred_config_id) {
-    ALOGW(
-        "Failed to set initial config %d during Init on display %d; "
-        "trying preferred config.",
-        initial_config_id, static_cast<int>(handle_));
-    set_config_err = SetConfig(configs_.preferred_config_id);
-  }
-  if (set_config_err != HwcDisplay::ConfigError::kNone) {
-    ALOGW(
-        "Failed to set preferred config %d during Init on display %d; "
-        "trying fallback modes.",
-        configs_.preferred_config_id, static_cast<int>(handle_));
-    set_config_err = FindBestFallbackMode(initial_config_id);
-    if (set_config_err != HwcDisplay::ConfigError::kNone) {
-      staged_power_mode_ = PowerMode::kOn;
-      if (boot_state == BootAnimationState::kActive) {
-        SetBootAnimationState(BootAnimationState::kInactive);
-        if (hwc_ != nullptr) {
-          hwc_->AbortEarlyBootAnimation();
-        }
+  if (SetBestInitialMode(prev_config) != HwcDisplay::ConfigError::kNone) {
+    staged_power_mode_ = PowerMode::kOn;
+    if (boot_state == BootAnimationState::kActive) {
+      SetBootAnimationState(BootAnimationState::kInactive);
+      if (hwc_ != nullptr) {
+        hwc_->AbortEarlyBootAnimation();
       }
     }
   }
