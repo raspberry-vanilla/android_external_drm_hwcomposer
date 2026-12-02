@@ -71,6 +71,7 @@ ubuntu/x86_64_android_tools:
 ubuntu/x86_64_android:
   extends:
     - .ubuntu/x86_64_hwc
+  timeout: 2h
   variables:
     FDO_DISTRIBUTION_VERSION: "24.04"
     FDO_DISTRIBUTION_EXEC: 'bash .ci/container/ubuntu/x86_64_android.sh'

@@ -13,8 +13,9 @@ source "${FDO_CI_BASH_HELPERS}"
 : "${RESULTS_DIR:=${CI_PROJECT_DIR}/results}"
 RESULTS_DIR="$(realpath -m "${RESULTS_DIR}")"
 : "${CI_JOB_ID:=$$}"
-: "${CUTTLEFISH_TARBALL:=cuttlefish.tar.xz}"
-: "${ANDROID_TOOLS_TARBALL:=android_tools.tar.xz}"
+: "${CUTTLEFISH_ZST_TARBALL:=cuttlefish.tar.zst}"
+: "${ANDROID_BUILD_TOOLS_TARBALL:=android_build_tools.tar.zst}"
+: "${ANDROID_CTS_TARBALL:=android_cts.tar.zst}"
 : "${TOOLS_DIR:=android-tools}"
 : "${BINARIES_DIR:=android-binaries}"
 
@@ -193,20 +194,16 @@ rm -rf --preserve-root "${CVD_WORK_DIR}"
 mkdir -p "${CVD_WORK_DIR}" "${CVD_TMP_DIR}"
 export TMPDIR="${CVD_TMP_DIR}"
 
+ZSTD_DECOMPRESS="zstd -d"
+
 fdo_log_section_start_collapsed get_cuttlefish "get_cuttlefish"
-tar xf "/${CUTTLEFISH_TARBALL}" -C "${CVD_WORK_DIR}"
+tar -I "${ZSTD_DECOMPRESS}" -xf "/${CUTTLEFISH_ZST_TARBALL}" -C "${CVD_WORK_DIR}"
 fdo_log_section_end get_cuttlefish
 
 fdo_log_section_start_collapsed get_tools "get_tools"
+tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_BUILD_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}"
 if [ "${NEED_ANDROID_CTS:-0}" = "1" ]; then
-  tar xf "/${ANDROID_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}" \
-    --exclude="${TOOLS_DIR}/cuttlefish-*.deb"
-else
-  # Non-CTS VTS/VKMS jobs only need build-tools and JDK to repack and sign the
-  # test APEX; skip decompressing the ~650 MB CTS testcases payload.
-  tar xf "/${ANDROID_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}" \
-    "${TOOLS_DIR}/build-tools" \
-    "${TOOLS_DIR}/android-cts/jdk"
+  tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_CTS_TARBALL}" -C "${CVD_WORK_DIR}"
 fi
 cp "/${BINARIES_DIR}/apexer" "${TOOLS_ROOT}/build-tools/"
 fdo_log_section_end get_tools
