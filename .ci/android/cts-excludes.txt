@@ -1,8 +1,5 @@
 x86_64 CtsDisplayTestCases android.display.cts.DisplayTest#testGetSupportedRefreshRatesIsDivisorRate
 
-# Lavapipe fails
-x86_64 CtsGpuTestCases android.gpu.vulkan.cts.VulkanFeaturesTest#testAndroidBaselineProfile2021Support
-
 # Excluded temporarily until support for these are added to drmhwc
 x86_64 CtsDisplayTestCases android.display.cts.DisplayTest#testGetSupportedRefreshRates
 x86_64 CtsGraphicsTestCases android.graphics.cts.SetFrameRateTest#testExactFrameRateMatch_NonSeamless
