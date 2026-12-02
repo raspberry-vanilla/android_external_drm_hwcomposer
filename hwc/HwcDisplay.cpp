@@ -343,7 +343,8 @@ void HwcDisplay::SetOutputType(OutputType hdr_output_type) {
       }
 
       // TODO(b/553171429): Clean up sentinel once early boot animation is active.
-      if (GetBootAnimationState() == BootAnimationState::kActive) {
+      if (GetBootAnimationState() == BootAnimationState::kActive &&
+          Properties::BootAnimationUsesSmpte170M()) {
         hdr_headroom_ = {};
         SetHdrOutputMetadata(kBt2020Gamut, TransferFunction::kSmpte170M);
         min_bpc_ = 8;
@@ -551,7 +552,7 @@ auto HwcDisplay::ValidateStagedComposition() -> ValidateResult {
 
   if (GetBootAnimationState() == BootAnimationState::kCleanup) {
     SetBootAnimationState(BootAnimationState::kInactive);
-    if (has_hdr_support_) {
+    if (has_hdr_support_ && Properties::BootAnimationUsesSmpte170M()) {
       SetOutputType(OutputType::kSystem);
     }
   }
@@ -903,6 +904,71 @@ void HwcDisplay::ClearStagedModeConfig() {
   if (vsync_worker_) {
     vsync_worker_->SetVsyncTimestampTracking(false);
   }
+}
+
+HwcDisplay::ConfigError HwcDisplay::FindBestFallbackMode(
+    ConfigId failed_initial_id) {
+  const auto pref_it = configs_.hwc_configs.find(configs_.preferred_config_id);
+  const OutputType preferred_output_type = pref_it != configs_.hwc_configs.end()
+                                               ? pref_it->second.output_type
+                                               : OutputType::kSdr;
+  const auto mode_rank = [this, preferred_output_type](ConfigId id) {
+    const auto &cfg = configs_.hwc_configs.at(id);
+    const auto &raw = cfg.mode.GetRawMode();
+    return std::make_tuple(uint64_t{raw.hdisplay} * raw.vdisplay, raw.vrefresh,
+                           raw.clock, cfg.output_type == preferred_output_type);
+  };
+
+  std::vector<ConfigId> candidate_ids;
+  candidate_ids.reserve(configs_.hwc_configs.size());
+  for (const auto &entry : configs_.hwc_configs) {
+    const ConfigId id = entry.first;
+    if (id != failed_initial_id && id != configs_.preferred_config_id) {
+      candidate_ids.push_back(id);
+    }
+  }
+
+  std::sort(candidate_ids.begin(), candidate_ids.end(),
+            [&mode_rank](ConfigId lhs_id, ConfigId rhs_id) {
+              const auto lhs_rank = mode_rank(lhs_id);
+              const auto rhs_rank = mode_rank(rhs_id);
+              if (lhs_rank != rhs_rank) {
+                return lhs_rank > rhs_rank;
+              }
+              return lhs_id < rhs_id;
+            });
+
+  for (const ConfigId id : candidate_ids) {
+    if (SetConfig(id) == HwcDisplay::ConfigError::kNone) {
+      ALOGI("Display %s fell back to config %d during Init",
+            GetDisplayName().c_str(), id);
+      return HwcDisplay::ConfigError::kNone;
+    }
+  }
+  ALOGW("Failed to set any config for display %d.", static_cast<int>(handle_));
+
+  // Set worst mode as pretend active mode, to avoid hacks in mainline Android
+  // that would wrongfully end up with SF assuming what the active mode is and
+  // blocking future modesets.
+  if (!configs_.hwc_configs.empty()) {
+    const auto worst_it = std::min_element(configs_.hwc_configs.begin(),
+                                           configs_.hwc_configs.end(),
+                                           [&mode_rank](const auto &lhs,
+                                                        const auto &rhs) {
+                                             const auto lhs_rank = mode_rank(
+                                                 lhs.first);
+                                             const auto rhs_rank = mode_rank(
+                                                 rhs.first);
+                                             if (lhs_rank != rhs_rank) {
+                                               return lhs_rank < rhs_rank;
+                                             }
+                                             return lhs.first > rhs.first;
+                                           });
+    active_config_id_ = worst_it->first;
+    SetOutputType(worst_it->second.output_type);
+  }
+
+  return HwcDisplay::ConfigError::kConfigFailed;
 }
 
 bool HwcDisplay::IsDozeSupported() const {
@@ -1484,7 +1550,6 @@ bool HwcDisplay::Init() {
     if (!RefreshConfigsFromConnector()) {
       return false;
     }
-    active_config_id_ = configs_.preferred_config_id;
     ClearStagedModeConfig();
     link_recovery_modeset_required_ = false;
   }
@@ -1525,33 +1590,22 @@ bool HwcDisplay::Init() {
     }
   }
 
-  if (GetDisplayType() == DisplayType::kExternal && !prev_config.has_value()) {
-    // Defer the initial blocking KMS modeset on external displays until the
-    // client (SurfaceFlinger / DisplayManager) finishes selecting its target
-    // mode and calls SetPowerMode(PowerMode::kOn). This avoids holding
-    // GetMainLock() on UEventThread across a blocking modeset, eliminates the
-    // ON -> OFF -> ON triple-modeset during SurfaceFlinger display
-    // registration, and avoids forcing the connector's raw preferred mode
-    // before DisplayManager applies its multi-display topology policy.
-    if (const HwcDisplayConfig *preferred_config = GetConfig(
-            configs_.preferred_config_id);
-        preferred_config != nullptr) {
-      SetOutputType(preferred_config->output_type);
-      vsync_worker_->SetVsyncPeriodNs(
-          preferred_config->mode.GetVSyncPeriodNs());
-    }
-    defer_commits_until_power_on_ = true;
-  } else {
-    auto set_config_err = SetConfig(initial_config_id);
-    if (set_config_err != HwcDisplay::ConfigError::kNone &&
-        initial_config_id != configs_.preferred_config_id) {
-      set_config_err = SetConfig(configs_.preferred_config_id);
-    }
+  auto set_config_err = SetConfig(initial_config_id);
+  if (set_config_err != HwcDisplay::ConfigError::kNone &&
+      initial_config_id != configs_.preferred_config_id) {
+    ALOGW(
+        "Failed to set initial config %d during Init on display %d; "
+        "trying preferred config.",
+        initial_config_id, static_cast<int>(handle_));
+    set_config_err = SetConfig(configs_.preferred_config_id);
+  }
+  if (set_config_err != HwcDisplay::ConfigError::kNone) {
+    ALOGW(
+        "Failed to set preferred config %d during Init on display %d; "
+        "trying fallback modes.",
+        configs_.preferred_config_id, static_cast<int>(handle_));
+    set_config_err = FindBestFallbackMode(initial_config_id);
     if (set_config_err != HwcDisplay::ConfigError::kNone) {
-      ALOGW(
-          "Failed to set preferred config %u during Init on display %d; "
-          "keeping display initialized for subsequent userspace modesets.",
-          configs_.preferred_config_id, static_cast<int>(handle_));
       staged_power_mode_ = PowerMode::kOn;
       if (boot_state == BootAnimationState::kActive) {
         SetBootAnimationState(BootAnimationState::kInactive);

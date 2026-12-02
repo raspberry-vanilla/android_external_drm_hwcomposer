@@ -110,12 +110,13 @@ constexpr uint32_t kFakeBytesPerPixel = 4;
 inline void InitFakeDrmProperty(DrmProperty& prop, uint32_t obj_id,
                                 uint32_t prop_id, const char* name,
                                 uint32_t flags = DRM_MODE_PROP_RANGE,
-                                uint64_t value = 0) {
+                                uint64_t value = 0,
+                                uint64_t range_max = UINT64_MAX) {
   drmModePropertyRes raw_prop{};
   raw_prop.prop_id = prop_id;
   raw_prop.flags = flags;
   std::strncpy(raw_prop.name, name, DRM_PROP_NAME_LEN - 1);
-  uint64_t values[2] = {0, UINT64_MAX};
+  uint64_t values[2] = {0, range_max};
   raw_prop.count_values = 2;
   raw_prop.values = values;
   drm_mode_property_enum enums[3] = {{0, "0"}, {1, "1"}, {value, "value"}};
@@ -803,18 +804,22 @@ class FakeDrmCrtc : public DrmCrtc {
 
 class FakeDrmColorOp : public DrmColorOp {
  public:
-  explicit FakeDrmColorOp(uint64_t id = kFakeColorOpBaseId, uint32_t index = 0)
+  explicit FakeDrmColorOp(uint64_t id = kFakeColorOpBaseId, uint32_t index = 0,
+                          uint64_t initial_data_blob = 0)
       : DrmColorOp(nullptr, id, index) {
     InitFakeDrmProperty(type_, static_cast<uint32_t>(id),
                         kFakeColorOpTypePropId, "TYPE", DRM_MODE_PROP_ENUM, 0);
     InitFakeDrmProperty(next_, static_cast<uint32_t>(id),
                         kFakeColorOpNextPropId, "NEXT", DRM_MODE_PROP_OBJECT,
                         0);
+    // Match kernel drm_property_create_bool() range [0, 1] so SetBypassValue
+    // stages 0 (active) and 1 (bypassed) via RangeMin()/RangeMax().
     InitFakeDrmProperty(bypass_, static_cast<uint32_t>(id),
                         kFakeColorOpBypassPropId, "BYPASS", DRM_MODE_PROP_RANGE,
-                        0);
+                        /*value=*/0, /*range_max=*/1);
     InitFakeDrmProperty(data_, static_cast<uint32_t>(id),
-                        kFakeColorOpDataPropId, "DATA", DRM_MODE_PROP_BLOB, 0);
+                        kFakeColorOpDataPropId, "DATA", DRM_MODE_PROP_BLOB,
+                        initial_data_blob);
   }
 };
 
@@ -879,9 +884,17 @@ class FakeDrmPlane : public DrmPlane {
     color_pipeline_.color_ops.clear();
     color_op_type_enum_map_.clear();
     if (has_color_pipeline) {
-      color_pipeline_.color_ops.push_back(std::make_unique<FakeDrmColorOp>());
+      AddColorOp(kFakeColorOpBaseId);
       color_op_type_enum_map_[0] = ColorOpType::kMatrix3x4;
     }
+  }
+
+  void AddColorOp(uint64_t color_op_id, uint64_t initial_data_blob = 0) {
+    color_pipeline_.color_ops.push_back(
+        std::make_unique<FakeDrmColorOp>(color_op_id,
+                                         static_cast<uint32_t>(
+                                             color_pipeline_.color_ops.size()),
+                                         initial_data_blob));
   }
 
   void SetColorPipelinePropertySupported(bool supported,

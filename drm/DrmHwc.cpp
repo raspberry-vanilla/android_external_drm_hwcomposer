@@ -372,38 +372,35 @@ DrmHwc::StartHdcpResult DrmHwc::StartHdcp(DisplayHandle display_handle) {
   /* Request to start HDCP on MST displays should be propagated to all other
    * MST displays as well.
    */
-  auto *connector = display->GetPipe().connector
-                        ? display->GetPipe().connector->Get()
-                        : nullptr;
-  if (connector != nullptr && connector->IsMst()) {
-    auto base_id = connector->GetPhysicalPortBaseId();
-    if (base_id.has_value()) {
-      for (const auto &[other_handle, other_display] : displays_) {
-        if (other_display && other_display.get() != display) {
-          auto *other_connector = other_display->GetPipe().connector
-                                      ? other_display->GetPipe()
-                                            .connector->Get()
-                                      : nullptr;
-          if (other_connector != nullptr && other_connector->IsConnected() &&
-              other_connector->IsMst()) {
-            auto other_base_id = other_connector->GetPhysicalPortBaseId();
-            if (other_base_id.has_value() && other_base_id == base_id) {
-              ALOGI("Propagating HDCP start to MST display with handle: %d",
-                    static_cast<int>(other_handle));
-              PrepareExplicitHdcpStart(other_handle);
-              success &= other_display->StartHdcp();
-            }
-          }
-        }
-      }
+  if (!display->IsInHeadlessMode()) {
+    for (HwcDisplay *sibling : GetMstSiblings(display->GetPipe())) {
+      const DisplayHandle sibling_handle = sibling->GetHandle();
+      ALOGI("Propagating HDCP start to MST display with handle: %" PRIu64,
+            sibling_handle);
+      PrepareExplicitHdcpStart(sibling_handle);
+      success &= sibling->StartHdcp();
     }
   }
 
   return success ? StartHdcpResult::kSuccess : StartHdcpResult::kNotSupported;
 }
 
-void DrmHwc::MaybeStartHdcpOnHotplug(HwcDisplay &display) const {
-  if (!hdcp_on_hotplug_enabled_) {
+void DrmHwc::MaybeStartHdcpOnHotplug(HwcDisplay &display) {
+  const DisplayHandle display_handle = display.GetHandle();
+  if (HasActiveMstSiblingHdcp(display)) {
+    ALOGI(
+        "Propagating active MST HDCP session to hotplugged display handle: "
+        "%" PRIu64,
+        display_handle);
+    PrepareExplicitHdcpStart(display_handle);
+    if (!display.StartHdcp()) {
+      ALOGI("%s, StartHdcp() not supported for MST display: %" PRIu64, __func__,
+            display_handle);
+    }
+    return;
+  }
+
+  if (!hdcp_on_hotplug_enabled_ || display.IsInHeadlessMode()) {
     return;
   }
 
@@ -415,7 +412,7 @@ void DrmHwc::MaybeStartHdcpOnHotplug(HwcDisplay &display) const {
         "%s, skipping default HDCP enabling for internal or MST display "
         "handle: "
         "%" PRIu64,
-        __func__, display.GetHandle());
+        __func__, display_handle);
     return;
   }
 
@@ -423,7 +420,7 @@ void DrmHwc::MaybeStartHdcpOnHotplug(HwcDisplay &display) const {
     ALOGI(
         "%s, StartHdcp() requested by default not supported for display: "
         "%" PRIu64,
-        __func__, display.GetHandle());
+        __func__, display_handle);
   }
 }
 
@@ -438,28 +435,64 @@ bool DrmHwc::IsHotplugHdcpDisplay(const HwcDisplay &display) const {
          !pipeline.connector->Get()->IsMst();
 }
 
-void DrmHwc::InvalidateMstHdcpType1CacheForPipeline(
-    const DrmDisplayPipeline &pipeline) {
+std::vector<HwcDisplay *> DrmHwc::GetMstSiblings(
+    const DrmDisplayPipeline &pipeline) const {
   auto *connector = pipeline.connector ? pipeline.connector->Get() : nullptr;
   if (connector == nullptr || !connector->IsMst()) {
-    return;
+    return {};
   }
   const auto base_id = connector->GetPhysicalPortBaseId();
   if (!base_id.has_value()) {
-    return;
+    return {};
   }
-  for (const auto &[_, display] : displays_) {
-    if (!display || display->IsInHeadlessMode() ||
-        display->GetPipe().device != pipeline.device) {
+  std::vector<HwcDisplay *> siblings;
+  for (const auto &[_, other_display] : displays_) {
+    if (!other_display || other_display->IsInHeadlessMode()) {
       continue;
     }
-    auto *other_connector = display->GetPipe().connector
-                                ? display->GetPipe().connector->Get()
-                                : nullptr;
-    if (other_connector != nullptr && other_connector->IsMst() &&
-        other_connector->GetPhysicalPortBaseId() == base_id) {
-      display->InvalidateHdcpType1Cache();
+    const auto &other_pipe = other_display->GetPipe();
+    if (&other_pipe == &pipeline || other_pipe.device != pipeline.device) {
+      continue;
     }
+    auto *other_connector = other_pipe.connector ? other_pipe.connector->Get()
+                                                 : nullptr;
+    if (other_connector != nullptr && other_connector->IsConnected() &&
+        other_connector->IsMst() &&
+        other_connector->GetPhysicalPortBaseId() == base_id) {
+      siblings.push_back(other_display.get());
+    }
+  }
+  return siblings;
+}
+
+bool DrmHwc::HasActiveMstSiblingHdcp(const HwcDisplay &display) const {
+  if (display.IsInHeadlessMode()) {
+    return false;
+  }
+  for (const HwcDisplay *sibling : GetMstSiblings(display.GetPipe())) {
+    const auto *hdcp = sibling->GetHdcpController();
+    if (hdcp == nullptr) {
+      continue;
+    }
+    switch (hdcp->GetHdcpState()) {
+      case HdcpController::HdcpState::kDesired:
+      case HdcpController::HdcpState::kRequested:
+      case HdcpController::HdcpState::kRetry:
+      case HdcpController::HdcpState::kEnabled:
+        return true;
+      case HdcpController::HdcpState::kUndesired:
+      case HdcpController::HdcpState::kInfeasible:
+      case HdcpController::HdcpState::kThreadExit:
+        break;
+    }
+  }
+  return false;
+}
+
+void DrmHwc::InvalidateMstHdcpType1CacheForPipeline(
+    const DrmDisplayPipeline &pipeline) {
+  for (HwcDisplay *sibling : GetMstSiblings(pipeline)) {
+    sibling->InvalidateHdcpType1Cache();
   }
 }
 

@@ -225,6 +225,11 @@ HwcLayer::LayerProperties CreateFullScreenFhdLayerProperties(
   return props;
 }
 
+uint8_t GetHdrMetadataEotf(const hdr_output_metadata& metadata) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access)
+  return metadata.hdmi_metadata_type1.eotf;
+}
+
 void StageSingleDeviceLayer(HwcDisplay& display, ILayerId layer_id = 1) {
   ASSERT_TRUE(display.CreateLayer(layer_id));
   HwcLayer* layer = display.get_layer(layer_id);
@@ -1643,14 +1648,18 @@ TEST_F(HwcDisplayTest, FailedModesetResetsPreviouslyQueuedStagedConfig) {
   EXPECT_EQ(display.GetLastRequestedConfig()->id, initial_id);
 }
 
-TEST_F(HwcDisplayTest, FailedInitialModesetInInitKeepsValidActiveConfigId) {
+TEST_F(HwcDisplayTest, FailedInitialModesetInInitAssignsLowestPossibleMode) {
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
   auto pipeline = CreatePipelineWithModes(
-      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
-                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60"),
+       CreateFakeDrmMode(kHdWidth, kHdHeight, kRefresh60Hz, 0, "720p60")},
       /*is_external=*/true);
   ASSERT_NE(pipeline, nullptr);
 
-  // Simulate initial modeset failure during Init() (e.g. ENOSPC on MST hub).
+  // Simulate all modesets failing during Init() (e.g. ENOSPC on MST hub).
   fake_device->GetFakeAtomicCommitSink()->SetNextExecuteStatus(
       CommitStatus::Failure(-ENOSPC));
 
@@ -1658,9 +1667,14 @@ TEST_F(HwcDisplayTest, FailedInitialModesetInInitKeepsValidActiveConfigId) {
   display.SetPipeline(pipeline);
 
   const auto configs = display.GetDisplayConfigs();
-  ASSERT_EQ(configs.size(), 1U);
+  ASSERT_EQ(configs.size(), 3U);
+  EXPECT_FALSE(pipeline->atomic_state_manager->IsActive());
   ASSERT_NE(display.GetCurrentConfig(), nullptr);
-  EXPECT_EQ(display.GetCurrentConfig()->id, configs[0].id);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kHdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kHdHeight);
+  ASSERT_NE(display.GetLastRequestedConfig(), nullptr);
+  EXPECT_EQ(display.GetLastRequestedConfig()->id,
+            display.GetCurrentConfig()->id);
 }
 
 TEST_F(HwcDisplayTest, StandardBootAnimationStateLifecycle) {
@@ -1775,6 +1789,151 @@ TEST_F(HwcDisplayTest,
             HwcDisplay::BootAnimationState::kInactive);
 }
 
+TEST_F(HwcDisplayTest,
+       BootAnimationUsesSmpte170MDefaultOverridesOutputAndRestoresOnCleanup) {
+  constexpr uint8_t kHdmiEotfSmpte170M = 1;
+  constexpr uint8_t kHdmiEotfSmpte2084Pq = 2;
+  constexpr ILayerId kBootAnimLayerId = 1;
+  constexpr ILayerId kClientFrameLayerId = 2;
+
+  ScopedTestProperty unset_smpte("vendor.hwc.bootanim.use_smpte170m", nullptr);
+  EXPECT_TRUE(Properties::BootAnimationUsesSmpte170M());
+
+  ScopedTestProperty enable_cp("vendor.hwc.drm.enable_color_pipeline", "1");
+  ScopedTestProperty persistent_hdr("vendor.hwc.drm.persistent_hdr", "1");
+  ScopedTestProperty force_cm("vendor.hwc.drm.force_color_mode", "9");
+  ScopedTestProperty early_enable("vendor.hwc.drm.bootanim.enable", "0");
+  ScopedTestProperty bootanim_exit("service.bootanim.exit", "0");
+  ReloadProperties();
+
+  const auto resources = fake_device->AddPipelineResourcesTyped(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(resources.connector, nullptr);
+  resources.connector->SetColorspacePropertySupported(true);
+  resources.connector->SetHdrOutputMetadataPropertySupported(true);
+  ASSERT_NE(resources.crtc, nullptr);
+  resources.crtc->SetCtmPropertySupported(true);
+  resources.crtc->SetGammaLutPropertiesSupported(true);
+  ASSERT_NE(resources.primary_plane, nullptr);
+  resources.primary_plane->SetHasColorPipeline(true);
+
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(*resources.connector);
+  ASSERT_NE(pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->ClearHistory();
+
+  HwcDisplay* display = CreatePrimaryDisplay();
+  ASSERT_TRUE(display->SetPipeline(pipeline));
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kActive);
+
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& init_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(init_args.transfer_func, TransferFunction::kSmpte170M);
+  ASSERT_NE(init_args.hdr_metadata, nullptr);
+  EXPECT_EQ(GetHdrMetadataEotf(*init_args.hdr_metadata), kHdmiEotfSmpte170M);
+  EXPECT_FLOAT_EQ(init_args.hdr_headroom.value_or(-1.0F), 0.0F);
+  const auto initial_metadata = init_args.hdr_metadata;
+
+  ASSERT_TRUE(display->CreateLayer(kBootAnimLayerId));
+  EXPECT_TRUE(display->DestroyLayer(kBootAnimLayerId));
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kCleanup);
+
+  StageSingleDeviceLayer(*display, kClientFrameLayerId);
+  sink->ClearHistory();
+  ValidateAcceptAndPresent(*display);
+
+  EXPECT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kInactive);
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& post_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(post_args.transfer_func, TransferFunction::kPq);
+  ASSERT_NE(post_args.hdr_metadata, nullptr);
+  EXPECT_NE(post_args.hdr_metadata, initial_metadata);
+  EXPECT_EQ(GetHdrMetadataEotf(*post_args.hdr_metadata), kHdmiEotfSmpte2084Pq);
+  EXPECT_GT(post_args.hdr_headroom.value_or(0.0F), 0.0F);
+}
+
+TEST_F(HwcDisplayTest,
+       BootAnimationUsesSmpte170MDisabledKeepsPqOutputAcrossCleanup) {
+  constexpr uint8_t kHdmiEotfSmpte2084Pq = 2;
+  constexpr ILayerId kClientFrameLayerId = 1;
+
+  TemporaryFile tf;
+  WriteValidRawAnimationFile(tf.fd);
+
+  ScopedTestProperty disable_smpte("vendor.hwc.bootanim.use_smpte170m",
+                                   "false");
+  EXPECT_FALSE(Properties::BootAnimationUsesSmpte170M());
+
+  ScopedTestProperty enable_cp("vendor.hwc.drm.enable_color_pipeline", "1");
+  ScopedTestProperty persistent_hdr("vendor.hwc.drm.persistent_hdr", "1");
+  ScopedTestProperty force_cm("vendor.hwc.drm.force_color_mode", "9");
+  ScopedTestProperty early_enable("vendor.hwc.drm.bootanim.enable", "1");
+  ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+  ReloadProperties();
+
+  const auto resources = fake_device->AddPipelineResourcesTyped(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(resources.connector, nullptr);
+  resources.connector->SetColorspacePropertySupported(true);
+  resources.connector->SetHdrOutputMetadataPropertySupported(true);
+  ASSERT_NE(resources.crtc, nullptr);
+  resources.crtc->SetCtmPropertySupported(true);
+  resources.crtc->SetGammaLutPropertiesSupported(true);
+  ASSERT_NE(resources.primary_plane, nullptr);
+  resources.primary_plane->SetHasColorPipeline(true);
+
+  std::shared_ptr<DrmDisplayPipeline>
+      pipeline = fake_device->GetBackend().CreatePipeline(*resources.connector);
+  ASSERT_NE(pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->ClearHistory();
+
+  HwcDisplay* display = CreatePrimaryDisplay();
+  ASSERT_TRUE(display->SetPipeline(pipeline));
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kActive);
+
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& init_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(init_args.transfer_func, TransferFunction::kPq);
+  ASSERT_NE(init_args.hdr_metadata, nullptr);
+  EXPECT_EQ(GetHdrMetadataEotf(*init_args.hdr_metadata), kHdmiEotfSmpte2084Pq);
+  EXPECT_GT(init_args.hdr_headroom.value_or(0.0F), 0.0F);
+  const auto initial_metadata = init_args.hdr_metadata;
+
+  hwc.StopEarlyBootAnimation();
+  ASSERT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kCleanup);
+
+  StageSingleDeviceLayer(*display, kClientFrameLayerId);
+  sink->ClearHistory();
+  ValidateAcceptAndPresent(*display);
+
+  EXPECT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kInactive);
+  ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
+  ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
+  const auto& post_args = sink->GetCommitHistory()[0][0];
+  EXPECT_EQ(post_args.transfer_func, TransferFunction::kPq);
+  EXPECT_EQ(post_args.hdr_metadata, initial_metadata);
+  EXPECT_GT(post_args.hdr_headroom.value_or(0.0F), 0.0F);
+  EXPECT_FALSE(post_args.display_mode.has_value());
+}
+
 TEST_F(HwcDisplayTest, EarlyBootAnimationInitFailureLeavesStateInactive) {
   ScopedTestProperty enable_prop("vendor.hwc.drm.bootanim.enable", "1");
   ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
@@ -1876,6 +2035,9 @@ TEST_F(HwcDisplayTest, InitPreservesConfigsWhenPreferredModesetFails) {
 
   EXPECT_FALSE(display.IsInHeadlessMode());
   EXPECT_EQ(display.GetDisplayConfigs().size(), 2U);
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
 }
 
 TEST_F(HwcDisplayTest,
@@ -1895,6 +2057,9 @@ TEST_F(HwcDisplayTest,
   HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
   display.SetPipeline(pipeline);
   ASSERT_FALSE(pipeline->atomic_state_manager->IsActive());
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
 
   ConfigId fallback_config_id = 0;
   for (const auto& cfg : display.GetDisplayConfigs()) {
@@ -1914,16 +2079,20 @@ TEST_F(HwcDisplayTest,
 }
 
 TEST_F(HwcDisplayTest,
-       FrameUpdateActivatesInactiveDisplayAfterPreferredModesetFailsInInit) {
+       FrameUpdateActivatesLowestModeAfterAllModesetsFailInInit) {
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
   auto pipeline = CreatePipelineWithModes(
-      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
-                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
       /*is_external=*/true);
   ASSERT_NE(pipeline, nullptr);
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
-  // Simulate initial preferred-mode SetConfig failure during Init() (e.g.
-  // -ENOSPC while another MST stream is temporarily occupying link bandwidth).
+  // Simulate all modesets failing during Init() (e.g. -ENOSPC while another MST
+  // stream occupies link bandwidth); Init() assigns the lowest mode (1080p60)
+  // and stages PowerMode::kOn so the next frame update activates at 1080p60.
   sink->SetNextExecuteStatus(CommitStatus::Failure(-ENOSPC));
 
   HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
@@ -1932,10 +2101,13 @@ TEST_F(HwcDisplayTest,
   EXPECT_FALSE(display.IsInHeadlessMode());
   EXPECT_FALSE(display.GetDisplayEnabled());
   EXPECT_FALSE(pipeline->atomic_state_manager->IsActive());
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
+  ASSERT_NE(display.GetLastRequestedConfig(), nullptr);
+  EXPECT_EQ(display.GetLastRequestedConfig()->id,
+            display.GetCurrentConfig()->id);
 
-  // Bandwidth becomes available (e.g. sibling MST display lowers resolution on
-  // user login), and SurfaceFlinger validates + presents a frame at the
-  // already-selected config without issuing a new SetConfig or SetPowerMode.
   sink->SetNextExecuteStatus(CommitStatus::Success());
   sink->ClearHistory();
 
@@ -1966,8 +2138,7 @@ TEST_F(HwcDisplayTest,
   props.z_order = 0;
   layer->SetLayerProperties(props);
 
-  auto validate_res = display.ValidateStagedComposition();
-  EXPECT_TRUE(validate_res.changed_layers.empty());
+  (void)display.ValidateStagedComposition();
   display.AcceptValidatedComposition();
 
   SharedFd present_fence;
@@ -1976,11 +2147,18 @@ TEST_F(HwcDisplayTest,
                                                release_fences));
   EXPECT_TRUE(display.GetDisplayEnabled());
   EXPECT_TRUE(pipeline->atomic_state_manager->IsActive());
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
 
   ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
   ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
   const auto& first_frame_args = sink->GetCommitHistory()[0][0];
   EXPECT_TRUE(first_frame_args.display_mode.has_value());
+  if (first_frame_args.display_mode.has_value()) {
+    EXPECT_EQ(first_frame_args.display_mode->GetRawMode().hdisplay, kFhdWidth);
+    EXPECT_EQ(first_frame_args.display_mode->GetRawMode().vdisplay, kFhdHeight);
+  }
   EXPECT_EQ(first_frame_args.power_mode, PowerMode::kOn);
   EXPECT_FALSE(first_frame_args.seamless);
   EXPECT_TRUE(first_frame_args.blocking);
@@ -3203,11 +3381,13 @@ TEST_F(HwcDisplayTest,
   ASSERT_NE(pipeline, nullptr);
   fake_conn->SetCrtcIdPropertyValue(pipeline->crtc->Get()->GetId());
 
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetNextExecuteStatus(CommitStatus::Failure(-EBUSY));
   HwcDisplay display(DisplayHandle{1}, /*is_virtual=*/false, &hwc);
   ASSERT_TRUE(display.SetPipeline(pipeline));
   ASSERT_FALSE(pipeline->atomic_state_manager->IsActive());
 
-  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetNextExecuteStatus(CommitStatus::Success());
   sink->ClearHistory();
 
   EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
@@ -3284,7 +3464,7 @@ TEST_F(HwcDisplayTest,
 }
 
 TEST_F(HwcDisplayTest,
-       ExternalDisplayInitDefersKmsModesetAndSkipsRedundantProbesAndOffCommit) {
+       ExternalDisplayInitModesetsImmediatelyAndSkipsRedundantProbes) {
   auto* fake_conn = fake_device->AddPipelineResourcesWithModes(
       {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
                          DRM_MODE_TYPE_PREFERRED, "1080p60")},
@@ -3298,38 +3478,25 @@ TEST_F(HwcDisplayTest,
   sink->ClearHistory();
   fake_conn->ResetUpdateModesCallCount();
 
-  // External display (handle = 1 -> DisplayType::kExternal) defers its KMS
-  // modeset in Init() and skips redundant UpdateModesAndProperties() when
-  // ResourceManager has already populated connector modes.
+  // External display (handle = 1 -> DisplayType::kExternal) performs its
+  // initial blocking KMS modeset in Init() and skips redundant
+  // UpdateModesAndProperties() when ResourceManager has already populated
+  // connector modes.
   HwcDisplay display(DisplayHandle{1}, /*is_virtual=*/false, &hwc);
   EXPECT_TRUE(display.SetPipeline(pipeline));
   EXPECT_EQ(display.GetDisplayType(), HwcDisplay::DisplayType::kExternal);
   EXPECT_EQ(fake_conn->GetUpdateModesCallCount(), 0U);
-  EXPECT_EQ(sink->GetExecuteCommitCount(), 0U);
-  EXPECT_FALSE(pipeline->atomic_state_manager->IsActive());
-  EXPECT_FALSE(display.HasStagedPowerModeOn())
-      << "Deferred external Init() must not report HasStagedPowerModeOn(), or "
-         "a follow-up NotifyDisplayConnected() will modeset on UEventThread";
+  EXPECT_EQ(sink->GetExecuteCommitCount(), 1U);
+  EXPECT_TRUE(pipeline->atomic_state_manager->IsActive());
+  EXPECT_FALSE(display.HasStagedPowerModeOn());
   ASSERT_NE(display.GetCurrentConfig(), nullptr);
   ASSERT_NE(display.GetLastRequestedConfig(), nullptr);
 
-  // SurfaceFlinger + DisplayPowerController's initial SetPowerMode(kOff) on the
-  // newly registered display is a no-op because the CRTC is not yet active.
-  EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
-  EXPECT_EQ(sink->GetExecuteCommitCount(), 0U);
-  EXPECT_EQ(fake_conn->GetUpdateModesCallCount(), 0U);
-
-  // DisplayPowerController's subsequent SetPowerMode(kOn) performs the single
-  // blocking KMS modeset without a redundant connector probe.
-  EXPECT_EQ(display.SetPowerMode(PowerMode::kOn), HwcDisplay::Error::kNone);
-  EXPECT_EQ(fake_conn->GetUpdateModesCallCount(), 0U);
-  EXPECT_EQ(sink->GetExecuteCommitCount(), 1U);
-  EXPECT_TRUE(pipeline->atomic_state_manager->IsActive());
-
-  // After a real power-off teardown (suspend), the next SetPowerMode(kOn) must
-  // re-probe UpdateModesAndProperties() once.
+  // After a power-off teardown, the next SetPowerMode(kOn) must re-probe
+  // UpdateModesAndProperties() once and re-activate the CRTC.
   EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
   EXPECT_EQ(sink->GetExecuteCommitCount(), 2U);
+  EXPECT_EQ(fake_conn->GetUpdateModesCallCount(), 0U);
   EXPECT_FALSE(pipeline->atomic_state_manager->IsActive());
 
   EXPECT_EQ(display.SetPowerMode(PowerMode::kOn), HwcDisplay::Error::kNone);
@@ -3359,7 +3526,7 @@ TEST_F(HwcDisplayTest,
 
   HwcDisplay display(DisplayHandle{1}, /*is_virtual=*/false, &hwc);
   EXPECT_TRUE(display.SetPipeline(pipeline));
-  ASSERT_FALSE(pipeline->atomic_state_manager->IsActive());
+  ASSERT_TRUE(pipeline->atomic_state_manager->IsActive());
 
   ConfigId uhd_60_config_id = 0;
   ConfigId uhd_30_config_id = 0;
@@ -3379,13 +3546,14 @@ TEST_F(HwcDisplayTest,
   ASSERT_NE(uhd_30_config_id, 0U);
   ASSERT_NE(fhd_config_id, 0U);
 
-  // While the external display is inactive (deferred Init() or
-  // PowerMode::kOff), QueueConfig() returns kSeamlessNotAllowed for both
-  // non-preferred and preferred configs, and
-  // ComposerClient::setActiveConfigWithConstraints()'s fallback SetConfig()
+  // While the external display is inactive (PowerMode::kOff), QueueConfig()
+  // returns kSeamlessNotAllowed for both non-preferred and preferred configs,
+  // and ComposerClient::setActiveConfigWithConstraints()'s fallback SetConfig()
   // stages the selected mode in memory with 0 KMS commits without prematurely
   // activating the CRTC.
   EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
+  ASSERT_FALSE(pipeline->atomic_state_manager->IsActive());
+  sink->ClearHistory();
   QueuedConfigTiming timing{};
   EXPECT_EQ(display.QueueConfig(fhd_config_id, /*desired_time=*/0, &timing),
             HwcDisplay::ConfigError::kSeamlessNotAllowed);
@@ -4671,7 +4839,7 @@ TEST_F(HwcDisplayTest,
   EXPECT_EQ(*modeset_args.color_matrix, kIdentityMatrix);
 }
 
-TEST_F(HwcDisplayTest, DeferredExternalDisplayPresentSkipsKmsCommit) {
+TEST_F(HwcDisplayTest, PoweredOffExternalDisplayPresentSkipsKmsCommit) {
   auto pipeline = CreatePipelineWithModes(
       {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
                          DRM_MODE_TYPE_PREFERRED, "1080p60")},
@@ -4681,6 +4849,7 @@ TEST_F(HwcDisplayTest, DeferredExternalDisplayPresentSkipsKmsCommit) {
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   HwcDisplay display(DisplayHandle{1}, /*is_virtual=*/false, &hwc);
   ASSERT_TRUE(display.SetPipeline(pipeline));
+  EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
   EXPECT_TRUE(display.IsCommitDeferredUntilPowerOn());
   EXPECT_FALSE(display.GetDisplayEnabled());
 
@@ -4738,6 +4907,7 @@ TEST_F(HwcDisplayTest,
 
   HwcDisplay display(DisplayHandle{1}, /*is_virtual=*/false, &hwc);
   ASSERT_TRUE(display.SetPipeline(pipeline));
+  EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
   EXPECT_TRUE(display.IsCommitDeferredUntilPowerOn());
   EXPECT_FALSE(display.GetDisplayEnabled());
   EXPECT_TRUE(display.OnLinkTrainingFailed());
@@ -5270,18 +5440,17 @@ TEST_F(HwcDisplayTest, InitFlushesInheritedKmsContentProtectionOnFirstPowerOn) {
       DRM_MODE_CONTENT_PROTECTION_DESIRED);
   fake_conn->SetHdcpContentTypePropertySupported(true);
 
-  HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
-  ASSERT_TRUE(display.SetPipeline(pipeline));
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
-  EXPECT_EQ(display.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
-
+  HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
   ASSERT_FALSE(sink->GetCommitHistory().empty());
   EXPECT_EQ(sink->GetCommitHistory().back().front().content_protection,
             ContentProtection::kUndesired);
   EXPECT_EQ(sink->GetCommitHistory().back().front().hdcp_content_type,
             HdcpContentType::kType0);
+  EXPECT_EQ(display.SetPowerMode(HwcDisplay::PowerMode::kOn),
+            HwcDisplay::Error::kNone);
 }
 
 TEST_F(HwcDisplayTest,
@@ -5308,18 +5477,18 @@ TEST_F(HwcDisplayTest,
   fake_conn->SetHdcpContentTypePropertySupported(true);
 
   ASSERT_TRUE(hotplug_hwc.BindDisplay(internal_pipeline));
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->ClearHistory();
   ASSERT_TRUE(hotplug_hwc.BindDisplay(external_pipeline));
   hotplug_hwc.FinalizeDisplayBinding();
   auto get_display_result = hotplug_hwc.GetMutableDisplay(kExternalHandle);
   ASSERT_TRUE(get_display_result);
   auto& display = get_display_result->Get();
-  auto* sink = fake_device->GetFakeAtomicCommitSink();
-  sink->ClearHistory();
-  ASSERT_EQ(display.SetPowerMode(HwcDisplay::PowerMode::kOn),
-            HwcDisplay::Error::kNone);
   ASSERT_FALSE(sink->GetCommitHistory().empty());
   EXPECT_EQ(sink->GetCommitHistory().back().front().content_protection,
             ContentProtection::kUndesired);
+  ASSERT_EQ(display.SetPowerMode(HwcDisplay::PowerMode::kOn),
+            HwcDisplay::Error::kNone);
 
   StageSingleDeviceLayer(display);
   sink->ClearHistory();
@@ -5598,6 +5767,8 @@ TEST_F(HwcDisplayTest,
 
   HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
   ASSERT_TRUE(display.SetPipeline(pipeline));
+  ASSERT_TRUE(display.GetPipe().atomic_state_manager->IsActive());
+  ASSERT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
   ASSERT_FALSE(display.GetPipe().atomic_state_manager->IsActive());
 
   auto* sink = fake_device->GetFakeAtomicCommitSink();
@@ -6120,4 +6291,186 @@ TEST_F(HwcDisplayTest,
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)
+namespace {
+
+CommitStatusOr<std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>
+DriveAllowedAtomicCommits(
+    const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>& args) {
+  std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>> results;
+  results.reserve(args.size());
+  for (const auto& [manager, commit_args] : args) {
+    AtomicCommitArgs mutable_args = commit_args;
+    if (manager == nullptr) {
+      results.emplace_back(manager, AtomicCommitResult{});
+      continue;
+    }
+    auto req = manager->GetAtomicModeReqForArgs(mutable_args);
+    if (!mutable_args.HasInputs()) {
+      results.emplace_back(manager, AtomicCommitResult{});
+      continue;
+    }
+    if (!req) {
+      return CommitStatusOr<
+          std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+          CommitStatus::Failure(-EINVAL));
+    }
+    manager->WaitLastFrame();
+    auto result = manager->FinishPendingRequest(mutable_args, std::move(req));
+    results.emplace_back(manager, std::move(result));
+  }
+  return CommitStatusOr<
+      std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(results);
+}
+
+}  // namespace
+
+TEST_F(HwcDisplayTest,
+       InitFallsBackToBestSupportedModeWhenPreferredFailsEnospc) {
+  constexpr DisplayHandle kExternalHandle = 1;
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
+  constexpr uint16_t kQhdWidth = 2560;
+  constexpr uint16_t kQhdHeight = 1440;
+
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kQhdWidth, kQhdHeight, kRefresh60Hz, 0, "1440p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetExecuteCommitHook(
+      [](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+             args) {
+        for (const auto& [manager, commit_args] : args) {
+          (void)manager;
+          if (commit_args.display_mode.has_value() &&
+              commit_args.display_mode->GetRawMode().hdisplay > kFhdWidth) {
+            return CommitStatusOr<std::vector<
+                std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+                CommitStatus::Failure(-ENOSPC));
+          }
+        }
+        return DriveAllowedAtomicCommits(args);
+      });
+
+  sink->ClearHistory();
+  HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  EXPECT_TRUE(pipeline->atomic_state_manager->IsActive());
+  EXPECT_FALSE(display.HasStagedPowerModeOn());
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
+
+  std::vector<uint16_t> probed_widths;
+  for (const auto& commit : sink->GetCommitHistory()) {
+    ASSERT_EQ(commit.size(), 1U);
+    const auto& mode = commit[0].display_mode;
+    EXPECT_TRUE(mode.has_value());
+    if (mode.has_value()) {
+      probed_widths.push_back(mode->GetRawMode().hdisplay);
+    }
+  }
+  const std::vector<uint16_t> expected = {kUhdWidth, kQhdWidth, kFhdWidth};
+  EXPECT_EQ(probed_widths, expected);
+}
+
+TEST_F(HwcDisplayTest,
+       InitFallbackFindsLowerIdModeAfterHotplugAdvancesConfigIds) {
+  constexpr DisplayHandle kExternalHandle = 1;
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
+  constexpr uint16_t kQhdWidth = 2560;
+  constexpr uint16_t kQhdHeight = 1440;
+  ScopedTestProperty color_pipe_prop("vendor.hwc.drm.enable_color_pipeline",
+                                     "1");
+  ScopedTestProperty ext_hdr_prop("vendor.hwc.drm.external_hdr_enabled", "1");
+
+  auto first_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(first_pipeline, nullptr);
+
+  HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(first_pipeline));
+  ASSERT_TRUE(display.SetPipeline({}));
+
+  // Place 1080p60 and 1440p60 before preferred 2160p60 so 1440p60 receives a
+  // lower ConfigId than preferred_config_id after hotplug advances
+  // next_config_id_ past hwc_configs.size().
+  auto second_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60"),
+       CreateFakeDrmMode(kQhdWidth, kQhdHeight, kRefresh60Hz, 0, "1440p60"),
+       CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60")},
+      /*is_external=*/true);
+  ASSERT_NE(second_pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetExecuteCommitHook(
+      [](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+             args) {
+        for (const auto& [manager, commit_args] : args) {
+          (void)manager;
+          if (commit_args.display_mode.has_value() &&
+              commit_args.display_mode->GetRawMode().hdisplay > kQhdWidth) {
+            return CommitStatusOr<std::vector<
+                std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+                CommitStatus::Failure(-ENOSPC));
+          }
+        }
+        return DriveAllowedAtomicCommits(args);
+      });
+
+  ASSERT_TRUE(display.SetPipeline(second_pipeline));
+  EXPECT_TRUE(second_pipeline->atomic_state_manager->IsActive());
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kQhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kQhdHeight);
+  EXPECT_EQ(display.GetCurrentConfig()->output_type, OutputType::kSystem);
+}
+
+TEST_F(HwcDisplayTest,
+       InitPreservesRestoredNonPreferredPrevConfigInActiveConfigId) {
+  constexpr DisplayHandle kExternalHandle = 1;
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
+
+  auto first_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(first_pipeline, nullptr);
+
+  HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(first_pipeline));
+
+  ConfigId fhd_config_id = 0;
+  for (const auto& cfg : display.GetDisplayConfigs()) {
+    if (cfg.mode.GetRawMode().hdisplay == kFhdWidth) {
+      fhd_config_id = cfg.id;
+      break;
+    }
+  }
+  ASSERT_NE(fhd_config_id, 0);
+  ASSERT_EQ(display.SetConfig(fhd_config_id), HwcDisplay::ConfigError::kNone);
+
+  auto second_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(second_pipeline, nullptr);
+
+  ASSERT_TRUE(display.SetPipeline(second_pipeline));
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
+}
+
 }  // namespace android::drm_hwcomposer

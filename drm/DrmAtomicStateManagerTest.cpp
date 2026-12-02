@@ -295,6 +295,28 @@ struct DrmAtomicStateManagerTest : public ::testing::Test {
     return plan;
   }
 
+  DrmModeAtomicReqUnique DisablePrimaryPlaneWithColorOps(
+      uint32_t degamma_op_id, uint32_t ctm_op_id) const {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+    auto* primary_plane = static_cast<FakeDrmPlane*>(
+        pipeline->primary_plane->Get());
+    EXPECT_NE(primary_plane, nullptr);
+    if (primary_plane == nullptr) {
+      return nullptr;
+    }
+    primary_plane->SetColorPipelinePropertySupported(/*supported=*/true,
+                                                     degamma_op_id);
+    primary_plane->AddColorOp(degamma_op_id, kFakeBlobBaseId);
+    primary_plane->AddColorOp(ctm_op_id, kFakeBlobBaseId + 1);
+    auto pset = MakeDrmModeAtomicReqUnique();
+    EXPECT_NE(pset, nullptr);
+    if (pset == nullptr) {
+      return nullptr;
+    }
+    EXPECT_EQ(primary_plane->AtomicDisablePlane(*pset), 0);
+    return pset;
+  }
+
   std::unique_ptr<TestDrmDevice> fake_device;
   FakeDrmConnector* fake_connector = nullptr;
   FakeDrmPlane* overlay_plane = nullptr;
@@ -1646,6 +1668,33 @@ TEST_F(DrmAtomicStateManagerTest, DisablePlaneResetsColorPipelineProperty) {
   EXPECT_EQ(primary_plane->AtomicDisablePlane(*pset), 0);
   EXPECT_EQ(GetAtomicReqPropertyValue(pset.get(), primary_plane->GetId(),
                                       kFakePlaneColorPipelinePropId),
+            0U);
+}
+
+TEST_F(DrmAtomicStateManagerTest, DisablePlaneBypassesColorPipelineColorOps) {
+  constexpr uint32_t kDegammaOpId = kFakeColorOpBaseId;
+  constexpr uint32_t kCtmOpId = kFakeColorOpBaseId + 1;
+  auto pset = DisablePrimaryPlaneWithColorOps(kDegammaOpId, kCtmOpId);
+  ASSERT_NE(pset, nullptr);
+  EXPECT_EQ(GetAtomicReqPropertyValue(pset.get(), kDegammaOpId,
+                                      kFakeColorOpBypassPropId),
+            1U);
+  EXPECT_EQ(GetAtomicReqPropertyValue(pset.get(), kCtmOpId,
+                                      kFakeColorOpBypassPropId),
+            1U);
+}
+
+TEST_F(DrmAtomicStateManagerTest,
+       DisablePlaneClearsColorPipelineColorOpDataBlobs) {
+  constexpr uint32_t kDegammaOpId = kFakeColorOpBaseId;
+  constexpr uint32_t kCtmOpId = kFakeColorOpBaseId + 1;
+  auto pset = DisablePrimaryPlaneWithColorOps(kDegammaOpId, kCtmOpId);
+  ASSERT_NE(pset, nullptr);
+  EXPECT_EQ(GetAtomicReqPropertyValue(pset.get(), kDegammaOpId,
+                                      kFakeColorOpDataPropId),
+            0U);
+  EXPECT_EQ(GetAtomicReqPropertyValue(pset.get(), kCtmOpId,
+                                      kFakeColorOpDataPropId),
             0U);
 }
 
