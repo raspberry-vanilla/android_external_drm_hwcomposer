@@ -341,32 +341,28 @@ fdo_log_section_end push_new_apex
 
 # Define helper to wait for critical services with a timeout
 function wait_for_services() {
-  # If this service is missing, cts-tradefed will fail device pretests
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep window)" = "" ] ; do sleep 1; done
-  echo "window ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep lock_settings)" = "" ] ; do sleep 1; done
-  echo "lock_settings ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep display)" = "" ] ; do sleep 1; done
-  echo "display ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep input)" = "" ] ; do sleep 1; done
-  echo "input ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep logcat)" = "" ] ; do sleep 1; done
-  echo "logcat ok"
-
-  # package manager and boot completion are needed before CTS/VTS can install APKs
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep -E '^  package[[:space:]]*$')" = "" ]; do sleep 1; done
-  echo "package ok"
-
-  until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do sleep 1; done
-  echo "boot_completed ok"
+  # Poll all critical services and boot completion in a single adb shell session
+  # to avoid repeated host-to-guest round trips.
+  until adb shell '
+    while true; do
+      svcs=$(dumpsys -l 2>/dev/null)
+      boot=$(getprop sys.boot_completed 2>/dev/null | tr -d "\r")
+      if printf "%s\n" "$svcs" | grep -q "window" &&
+         printf "%s\n" "$svcs" | grep -q "lock_settings" &&
+         printf "%s\n" "$svcs" | grep -q "display" &&
+         printf "%s\n" "$svcs" | grep -q "input" &&
+         printf "%s\n" "$svcs" | grep -q "logcat" &&
+         printf "%s\n" "$svcs" | grep -qE "^  package[[:space:]]*$" &&
+         [ "$boot" = "1" ]; then
+        echo "all critical services and boot_completed ok"
+        exit 0
+      fi
+      sleep 1
+    done
+  '; do
+    sleep 1
+  done
 }
 
 export -f wait_for_services
 timeout -k 30s 15m bash -c wait_for_services
-
-# Look for other missing services
-adb shell dumpsys > /dev/null
