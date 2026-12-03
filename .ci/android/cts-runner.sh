@@ -9,17 +9,24 @@ if [[ -z ${CI_PROJECT_DIR:-} ]]; then
     CI_PROJECT_DIR="$(dirname "${0}")/../.."
 fi
 
-ALL_SHARDS_REGEX='^x86_64 (CtsDisplayTestCases|CtsGraphicsTestCases)([[:space:]]|$)'
+# Keep shard keys in sync with android-cts.parallel.matrix.CTS_SHARD in .gitlab-ci.yml (verified by .ci/check-build-sync.py).
+declare -A CTS_SHARD_MODULES=(
+  [display]="CtsDisplayTestCases"
+  [graphics]="CtsGraphicsTestCases"
+)
+ALL_SHARD_MODULES="$(printf '%s\n' "${CTS_SHARD_MODULES[@]}" | sort | paste -sd'|' -)"
+ALL_SHARDS_REGEX="^x86_64 (${ALL_SHARD_MODULES})([[:space:]]|\$)"
+
 CTS_SHARD="${CTS_SHARD:-all}"
-case "${CTS_SHARD}" in
-  all)      SHARD_REGEX='.' ;;
-  display)  SHARD_REGEX='^x86_64 CtsDisplayTestCases([[:space:]]|$)' ;;
-  graphics) SHARD_REGEX='^x86_64 CtsGraphicsTestCases([[:space:]]|$)' ;;
-  *)
-    echo "ERROR: Unknown CTS_SHARD '${CTS_SHARD}' (expected: all, display, graphics)" >&2
-    exit 1
-    ;;
-esac
+if [ "${CTS_SHARD}" = "all" ]; then
+  SHARD_REGEX='.'
+elif [[ "${CTS_SHARD}" =~ ^[a-z0-9_-]+$ ]] && [ -n "${CTS_SHARD_MODULES[${CTS_SHARD}]+x}" ]; then
+  SHARD_REGEX="^x86_64 (${CTS_SHARD_MODULES[${CTS_SHARD}]})([[:space:]]|\$)"
+else
+  VALID_SHARDS="$(printf '%s\n' "${!CTS_SHARD_MODULES[@]}" | sort | paste -sd',' - | sed 's/,/, /g')"
+  echo "ERROR: Unknown CTS_SHARD '${CTS_SHARD}' (expected: all, ${VALID_SHARDS})" >&2
+  exit 1
+fi
 
 INCLUDE_FILE="${CI_PROJECT_DIR}/.ci/android/cts-includes.txt"
 EXCLUDE_FILE="${CI_PROJECT_DIR}/.ci/android/cts-excludes.txt"
