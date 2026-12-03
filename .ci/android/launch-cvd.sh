@@ -363,3 +363,15 @@ function wait_for_services() {
 
 export -f wait_for_services
 timeout -k 30s 15m bash -c wait_for_services
+
+HOST_HWC3_OUT="$(sha256sum "${HWC3_BINARY}")"
+HOST_HWC3_SHA="${HOST_HWC3_OUT%%[[:space:]]*}"
+GUEST_HWC3_BIN="/apex/com.android.hardware.graphics.composer/bin/hw/android.hardware.composer.hwc3-service.drm"
+GUEST_HWC3_OUT="$(safe_adb -t 30 shell sha256sum "${GUEST_HWC3_BIN}")"
+GUEST_HWC3_OUT="${GUEST_HWC3_OUT//$'\r'/}"
+GUEST_HWC3_SHA="${GUEST_HWC3_OUT%%[[:space:]]*}"
+if [ -z "${HOST_HWC3_SHA}" ] || [ "${HOST_HWC3_SHA}" != "${GUEST_HWC3_SHA}" ]; then
+  echo "ERROR: Active guest HWC3 binary SHA (${GUEST_HWC3_SHA:-<empty>}) does not match built binary (${HOST_HWC3_SHA:-<empty>})" >&2
+  exit 1
+fi
+echo "Verified active guest HWC3 binary SHA: ${GUEST_HWC3_SHA}"
