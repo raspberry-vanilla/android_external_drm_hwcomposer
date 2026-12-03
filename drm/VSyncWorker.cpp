@@ -113,11 +113,9 @@ void VSyncWorker::SetVsyncTimestampTracking(bool enabled) {
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     enable_vsync_timestamps_ = enabled;
-    if (enabled) {
-      // Reset the freshness flag to ensure that only a fresh timestamp is
-      // returned from GetLastVsyncTimestamp.
-      last_timestamp_is_fresh_ = false;
-    }
+    // Reset freshness on both enable and disable so GetLastVsyncTimestamp()
+    // only returns a sample captured during the active tracking window.
+    last_timestamp_is_fresh_ = false;
   }
   UpdateVSyncControl();
 }
@@ -127,9 +125,12 @@ bool VSyncWorker::IsVsyncTimestampTrackingEnabled() const {
   return enable_vsync_timestamps_;
 }
 
-uint32_t VSyncWorker::GetLastVsyncTimestamp() {
+std::optional<int64_t> VSyncWorker::GetLastVsyncTimestamp() {
   const std::lock_guard<std::mutex> lock(mutex_);
-  return last_timestamp_is_fresh_ ? last_timestamp_.value_or(0) : 0;
+  if (!enable_vsync_timestamps_ || !last_timestamp_is_fresh_) {
+    return std::nullopt;
+  }
+  return last_timestamp_;
 }
 
 void VSyncWorker::UpdateLastVsyncTimeWithPresentTime() {

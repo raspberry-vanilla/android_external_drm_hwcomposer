@@ -2360,14 +2360,18 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args) {
     }
   }
   if (a_args.display_mode) {
-    // Get the vsync period before updating active_config_id.
+    // Capture the previous vsync period and any tracked hardware timestamp
+    // before clearing staged mode tracking and updating active_config_id_.
     uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
+    const std::optional<int64_t>
+        last_vsync_ts = vsync_worker_ ? vsync_worker_->GetLastVsyncTimestamp()
+                                      : std::nullopt;
     ClearStagedModeConfig();
-    uint32_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
-    if (last_vsync_ts != 0) {
+    if (last_vsync_ts.has_value()) {
       hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
-                                                      last_vsync_ts +
-                                                          prev_vperiod_ns);
+                                                      *last_vsync_ts +
+                                                          static_cast<int64_t>(
+                                                              prev_vperiod_ns));
     }
 
     // If display_config_id is nullopt that indicates a logic error.
