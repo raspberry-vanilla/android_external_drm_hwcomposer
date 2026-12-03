@@ -330,8 +330,8 @@ popd
 # wait-for-device with a 3-minute timeout so a wedged Cuttlefish vsock/adbd
 # fails fast and triggers automatic job retry instead of stalling for 60m.
 adb logcat -c
-adb reboot
-sleep 2
+timeout -k 10s 60s adb reboot
+timeout -k 10s 30s adb wait-for-disconnect
 timeout -k 10s 3m adb wait-for-device
 adb devices
 fdo_log_section_end push_new_apex
