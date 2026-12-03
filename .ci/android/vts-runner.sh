@@ -259,7 +259,7 @@ function run_vts() {
   fi
   adb logcat -d > "${RESULTS_DIR}/logcat_${test_name}.txt" || true
   if [[ "$TIMED_OUT" -ne 0 ]]; then
-    adb shell "pkill -9 -f VtsHalGraphicsComposer3_TargetTest >/dev/null 2>&1 || true"
+    adb shell "pkill -l 9 -f '[V]tsHalGraphicsComposer3_TargetTest' >/dev/null 2>&1 || true"
   fi
 
   adb pull "/data/local/tmp/${results_log}" "${RESULTS_DIR}"
