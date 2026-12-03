@@ -194,16 +194,14 @@ rm -rf --preserve-root "${CVD_WORK_DIR}"
 mkdir -p "${CVD_WORK_DIR}" "${CVD_TMP_DIR}"
 export TMPDIR="${CVD_TMP_DIR}"
 
-ZSTD_DECOMPRESS="zstd -d"
-
 fdo_log_section_start_collapsed get_cuttlefish "get_cuttlefish"
-tar -I "${ZSTD_DECOMPRESS}" -xf "/${CUTTLEFISH_ZST_TARBALL}" -C "${CVD_WORK_DIR}"
+tar --zstd -xf "/${CUTTLEFISH_ZST_TARBALL}" -C "${CVD_WORK_DIR}"
 fdo_log_section_end get_cuttlefish
 
 fdo_log_section_start_collapsed get_tools "get_tools"
-tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_BUILD_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}"
+tar --zstd -xf "/${ANDROID_BUILD_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}"
 if [ "${NEED_ANDROID_CTS:-0}" = "1" ]; then
-  tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_CTS_TARBALL}" -C "${CVD_WORK_DIR}"
+  tar --zstd -xf "/${ANDROID_CTS_TARBALL}" -C "${CVD_WORK_DIR}"
 fi
 cp "/${BINARIES_DIR}/apexer" "${TOOLS_ROOT}/build-tools/"
 fdo_log_section_end get_tools
