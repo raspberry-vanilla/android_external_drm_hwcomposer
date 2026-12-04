@@ -411,6 +411,8 @@ class HwcDisplay : public ICompositorDisplay {
   }
 
  private:
+  friend struct HwcDisplayTest;
+
   bool HasPhysicalConnector() const;
   std::optional<bool> ProbeHdcpType1Support();
   void ResolvePendingHdcpContentType();

@@ -49,12 +49,12 @@ class VSyncWorker {
   // Set or clear a callback to be fired on vsync.
   void SetTimestampCallback(std::optional<VsyncTimestampCallback> &&callback);
 
-  // Enable vsync timestamp tracking. GetLastVsyncTimestamp will return 0 if
-  // vsync tracking is disabled, or if no vsync has happened since it was
-  // enabled.
+  // Enable vsync timestamp tracking. GetLastVsyncTimestamp returns
+  // std::nullopt if vsync tracking is disabled, or if no vsync has happened
+  // since it was enabled.
   void SetVsyncTimestampTracking(bool enabled);
   bool IsVsyncTimestampTrackingEnabled() const;
-  uint32_t GetLastVsyncTimestamp();
+  std::optional<int64_t> GetLastVsyncTimestamp();
 
   void AddLastPresentFence(SharedFd &fence);
 
@@ -65,6 +65,7 @@ class VSyncWorker {
   void StopThread();
 
  private:
+  friend struct HwcDisplayTest;
   VSyncWorker() = default;
 
   void ThreadFn();

@@ -3,6 +3,11 @@
 
 set -e
 
+if [ -n "${VTS_RUNNER_LOADED:-}" ]; then
+  return 0
+fi
+VTS_RUNNER_LOADED=1
+
 # shellcheck disable=SC2034 # exit code is used in the err trap
 EXIT_CODE=1
 VKMS_DIR="/config/vkms/my-vkms"
@@ -154,8 +159,24 @@ function reload_vkms() {
   safe_adb root
 
   stop_hwc
-  adb shell "echo 0 > ${VKMS_DIR}/enabled 2>/dev/null || true"
-  adb shell /vendor/bin/modprobe -d /vendor/lib/modules -r vkms || true
+  if adb shell "[ -d ${VKMS_DIR} ]"; then
+    adb shell /data/local/tmp/teardown_vkms || true
+    # Re-stop HWC in case teardown_vkms restarted it before module unload.
+    stop_hwc
+  fi
+  if adb shell "[ -d ${VKMS_DIR} ]"; then
+    adb shell "echo 0 > ${VKMS_DIR}/enabled 2>/dev/null || true"
+    adb shell "find ${VKMS_DIR} -type l -delete >/dev/null 2>&1 || true"
+    adb shell "find ${VKMS_DIR} -depth -mindepth 2 -type d -exec rmdir {} + 2>/dev/null || true"
+    adb shell "rmdir ${VKMS_DIR} 2>/dev/null || true"
+  fi
+  if adb shell "lsmod | grep -q '^vkms '"; then
+    adb shell rmmod vkms
+  fi
+  if adb shell "lsmod | grep -q '^vkms '"; then
+    echo "ERROR: vkms module still loaded after rmmod" >&2
+    return 1
+  fi
   adb logcat -b events -d | grep -iE 'rescue|watchdog|fatal' || true
 
   adb shell /vendor/bin/modprobe -d /vendor/lib/modules vkms \
@@ -236,6 +257,10 @@ function run_vts() {
       adb logcat -d | grep -E "hwc|VtsHalGraphicsComposer3_TargetTest|ActivityManager" > "${RESULTS_DIR}/vts_results_${test_name}.timeout"
       echo "${test_name} timed out."
   fi
+  adb logcat -d > "${RESULTS_DIR}/logcat_${test_name}.txt" || true
+  if [[ "$TIMED_OUT" -ne 0 ]]; then
+    adb shell "pkill -9 -f VtsHalGraphicsComposer3_TargetTest >/dev/null 2>&1 || true"
+  fi
 
   adb pull "/data/local/tmp/${results_log}" "${RESULTS_DIR}"
   [ -s "${RESULTS_DIR}/${results_log}" ]
@@ -272,3 +297,4 @@ function run_vts() {
 safe_adb root
 safe_adb push "/${BINARIES_DIR}/VtsHalGraphicsComposer3_TargetTest" /data/local/tmp/
 safe_adb push "/${BINARIES_DIR}/setup_vkms_connectors_for_atest" /data/local/tmp/
+safe_adb push "/${BINARIES_DIR}/teardown_vkms" /data/local/tmp/

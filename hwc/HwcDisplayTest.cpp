@@ -59,6 +59,7 @@
 #include "drm/DrmMode.h"
 #include "drm/DrmTestUtils.h"
 #include "drm/ResourceManager.h"
+#include "drm/VSyncWorker.h"
 #include "hwc/HwcBufferCache.h"
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
@@ -127,7 +128,9 @@ class TestDrmHwc : public DrmHwc {
     ++vsync_count_;
   }
   void SendVsyncPeriodTimingChangedEventToClient(
-      DisplayHandle /*display_handle*/, int64_t /*timestamp*/) const override {
+      DisplayHandle /*display_handle*/, int64_t timestamp) const override {
+    last_vsync_period_timing_changed_ts_.store(timestamp);
+    ++vsync_period_timing_changed_count_;
   }
   void SendRefreshEventToClient(DisplayHandle /*display_handle*/) override {
     ++refresh_count_;
@@ -189,12 +192,27 @@ class TestDrmHwc : public DrmHwc {
     return hotplug_count_.load();
   }
 
+  void ResetVsyncPeriodTimingChanged() {
+    vsync_period_timing_changed_count_.store(0);
+    last_vsync_period_timing_changed_ts_.store(0);
+  }
+
+  int GetVsyncPeriodTimingChangedCount() const {
+    return vsync_period_timing_changed_count_.load();
+  }
+
+  int64_t GetLastVsyncPeriodTimingChangedTimestamp() const {
+    return last_vsync_period_timing_changed_ts_.load();
+  }
+
  private:
   mutable std::mutex hdcp_mutex_;
   std::condition_variable hdcp_cv_;
   std::optional<HdcpContentType> last_hdcp_level_;
   int hdcp_callback_count_ = 0;
   mutable std::atomic<int> vsync_count_{0};
+  mutable std::atomic<int> vsync_period_timing_changed_count_{0};
+  mutable std::atomic<int64_t> last_vsync_period_timing_changed_ts_{0};
   std::atomic<int> refresh_count_{0};
   std::atomic<int> hotplug_count_{0};
 };
@@ -588,6 +606,29 @@ struct HwcDisplayTest : public ::testing::Test {
                                                  release_fences));
   }
 
+  static VSyncWorker* GetVsyncWorker(HwcDisplay& display) {
+    return display.vsync_worker_.get();
+  }
+
+  static void SeedFreshVsyncTimestamp(HwcDisplay& display,
+                                      int64_t timestamp_ns) {
+    ASSERT_NE(display.vsync_worker_, nullptr);
+    display.vsync_worker_->StopThread();
+    const std::lock_guard<std::mutex> lock(display.vsync_worker_->mutex_);
+    display.vsync_worker_->enable_vsync_timestamps_ = true;
+    display.vsync_worker_->last_timestamp_ = timestamp_ns;
+    display.vsync_worker_->last_timestamp_is_fresh_ = true;
+  }
+
+  static void ClearFreshVsyncTimestamp(HwcDisplay& display) {
+    ASSERT_NE(display.vsync_worker_, nullptr);
+    display.vsync_worker_->StopThread();
+    const std::lock_guard<std::mutex> lock(display.vsync_worker_->mutex_);
+    display.vsync_worker_->enable_vsync_timestamps_ = true;
+    display.vsync_worker_->last_timestamp_.reset();
+    display.vsync_worker_->last_timestamp_is_fresh_ = false;
+  }
+
   ScopedTestProperty reset_bootanim_completed{"vendor.hwc.bootanim.completed",
                                               ""};
   std::unique_ptr<FakeDrmDevice> fake_device;
@@ -847,6 +888,207 @@ TEST_F(HwcDisplayTest, QueueSeamlessConfigUpdatesRequestedAndNextConfig) {
   EXPECT_EQ(display.GetLastRequestedConfig()->id, next_id);
   ASSERT_NE(display.GetNextConfig(), nullptr);
   EXPECT_EQ(display.GetNextConfig()->id, next_id);
+}
+
+TEST_F(HwcDisplayTest, SeamlessModeCommitPreserves64BitVsyncAppliedTimestamp) {
+  constexpr int64_t kHighMonotonicVsyncNs = (1LL << 34) + 123'456'789LL;
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh120Hz, 0, "1080p120")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  const auto configs = display.GetDisplayConfigs();
+  ASSERT_EQ(configs.size(), 2U);
+  const auto prev_period_ns = static_cast<int64_t>(
+      display.GetCurrentConfig()->mode.GetVSyncPeriodNs());
+  const ConfigId next_id = configs[1].id;
+
+  StageSingleDeviceLayer(display);
+  QueuedConfigTiming timing{};
+  ASSERT_EQ(display.QueueConfig(next_id, /*desired_time=*/0, &timing),
+            HwcDisplay::ConfigError::kNone);
+  const int64_t
+      seeded_vsync_ns = std::max(ResourceManager::GetTimeMonotonicNs(),
+                                 kHighMonotonicVsyncNs);
+  SeedFreshVsyncTimestamp(display, seeded_vsync_ns);
+  hwc.ResetVsyncPeriodTimingChanged();
+
+  ValidateAcceptAndPresent(display);
+
+  EXPECT_EQ(hwc.GetVsyncPeriodTimingChangedCount(), 1);
+  EXPECT_EQ(hwc.GetLastVsyncPeriodTimingChangedTimestamp(),
+            seeded_vsync_ns + prev_period_ns);
+}
+
+TEST_F(HwcDisplayTest,
+       DisablingVsyncTimestampTrackingInvalidatesSampleFreshness) {
+  constexpr int64_t kHighMonotonicVsyncNs = (1LL << 34) + 123'456'789LL;
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  VSyncWorker* vsync_worker = GetVsyncWorker(display);
+  ASSERT_NE(vsync_worker, nullptr);
+  const auto period_ns = static_cast<int64_t>(
+      display.GetCurrentConfig()->mode.GetVSyncPeriodNs());
+
+  SeedFreshVsyncTimestamp(display, kHighMonotonicVsyncNs);
+  ASSERT_EQ(vsync_worker->GetLastVsyncTimestamp(), kHighMonotonicVsyncNs);
+
+  vsync_worker->SetVsyncTimestampTracking(false);
+  EXPECT_EQ(vsync_worker->GetLastVsyncTimestamp(), std::nullopt);
+
+  // Re-enabling tracking before a new vblank must still report no fresh
+  // sample, while preserving last_timestamp_ for phase-aligned predictions.
+  vsync_worker->SetVsyncTimestampTracking(true);
+  EXPECT_EQ(vsync_worker->GetLastVsyncTimestamp(), std::nullopt);
+  EXPECT_EQ(vsync_worker->GetNextVsyncTimestamp(kHighMonotonicVsyncNs +
+                                                (period_ns / 2)),
+            kHighMonotonicVsyncNs + period_ns);
+}
+
+TEST_F(HwcDisplayTest,
+       SeamlessModeCommitSynthesizesVsyncAppliedTimestampWithoutSample) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh120Hz, 0, "1080p120")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  const auto prev_period_ns = static_cast<int64_t>(
+      display.GetCurrentConfig()->mode.GetVSyncPeriodNs());
+  const ConfigId next_id = display.GetDisplayConfigs()[1].id;
+
+  StageSingleDeviceLayer(display);
+  QueuedConfigTiming timing{};
+  ASSERT_EQ(display.QueueConfig(next_id, /*desired_time=*/0, &timing),
+            HwcDisplay::ConfigError::kNone);
+  ClearFreshVsyncTimestamp(display);
+  hwc.ResetVsyncPeriodTimingChanged();
+
+  const int64_t before_present_ns = ResourceManager::GetTimeMonotonicNs();
+  ValidateAcceptAndPresent(display);
+  const int64_t after_present_ns = ResourceManager::GetTimeMonotonicNs();
+
+  EXPECT_EQ(hwc.GetVsyncPeriodTimingChangedCount(), 1);
+  const int64_t applied_ns = hwc.GetLastVsyncPeriodTimingChangedTimestamp();
+  EXPECT_GE(applied_ns, before_present_ns + prev_period_ns);
+  EXPECT_LE(applied_ns, after_present_ns + prev_period_ns);
+}
+
+TEST_F(HwcDisplayTest, SeamlessModeCommitAdvancesStaleVsyncSampleInPhase) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh120Hz, 0, "1080p120")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  const auto prev_period_ns = static_cast<int64_t>(
+      display.GetCurrentConfig()->mode.GetVSyncPeriodNs());
+  const ConfigId next_id = display.GetDisplayConfigs()[1].id;
+
+  StageSingleDeviceLayer(display);
+  QueuedConfigTiming timing{};
+  ASSERT_EQ(display.QueueConfig(next_id, /*desired_time=*/0, &timing),
+            HwcDisplay::ConfigError::kNone);
+  const int64_t stale_vsync_ns = ResourceManager::GetTimeMonotonicNs() -
+                                 (3 * prev_period_ns) - (prev_period_ns / 2);
+  SeedFreshVsyncTimestamp(display, stale_vsync_ns);
+  hwc.ResetVsyncPeriodTimingChanged();
+
+  const int64_t before_present_ns = ResourceManager::GetTimeMonotonicNs();
+  ValidateAcceptAndPresent(display);
+  const int64_t after_present_ns = ResourceManager::GetTimeMonotonicNs();
+
+  EXPECT_EQ(hwc.GetVsyncPeriodTimingChangedCount(), 1);
+  const int64_t applied_ns = hwc.GetLastVsyncPeriodTimingChangedTimestamp();
+  EXPECT_GT(applied_ns, before_present_ns);
+  EXPECT_LE(applied_ns, after_present_ns + prev_period_ns);
+  EXPECT_EQ((applied_ns - stale_vsync_ns) % prev_period_ns, 0);
+}
+
+TEST_F(HwcDisplayTest,
+       SeamlessReapplyOfActiveConfigDoesNotEmitVsyncPeriodTimingChanged) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh120Hz, 0, "1080p120")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  const ConfigId active_id = display.GetCurrentConfig()->id;
+
+  StageSingleDeviceLayer(display);
+  QueuedConfigTiming timing{};
+  ASSERT_EQ(display.QueueConfig(active_id, /*desired_time=*/0, &timing),
+            HwcDisplay::ConfigError::kNone);
+  ClearFreshVsyncTimestamp(display);
+  hwc.ResetVsyncPeriodTimingChanged();
+
+  ValidateAcceptAndPresent(display);
+
+  EXPECT_EQ(hwc.GetVsyncPeriodTimingChangedCount(), 0);
+}
+
+TEST_F(HwcDisplayTest, BlockingModesetDoesNotEmitVsyncPeriodTimingChanged) {
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh120Hz, 0, "1080p120"),
+       CreateFakeDrmMode(kHdWidth, kHdHeight, kRefresh120Hz, 0, "720p120")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+  fake_device->GetFakeAtomicCommitSink()->SetTestCommitHook(
+      [](const auto& commits) {
+        for (const auto& [_, args] : commits) {
+          if (args.seamless && args.display_mode &&
+              args.display_mode->GetRawMode().hdisplay != kFhdWidth) {
+            return CommitStatus::Failure(-EINVAL);
+          }
+        }
+        return CommitStatus::Success();
+      });
+  ASSERT_TRUE(hwc.BindDisplay(pipeline));
+  hwc.FinalizeDisplayBinding();
+  ConfigId hd_id = 0;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    HwcDisplay& primary = get_display_result->Get();
+    const auto configs = primary.GetDisplayConfigs();
+    ASSERT_EQ(configs.size(), 3U);
+    ASSERT_EQ(configs[0].group_id, configs[1].group_id);
+    ASSERT_NE(configs[0].group_id, configs[2].group_id);
+    hd_id = configs[2].id;
+
+    QueuedConfigTiming timing{};
+    ASSERT_EQ(primary.QueueConfig(configs[1].id, /*desired_time=*/0, &timing),
+              HwcDisplay::ConfigError::kNone);
+    ASSERT_TRUE(primary.IsVsyncTimestampTrackingEnabled());
+  }
+  hwc.ResetVsyncPeriodTimingChanged();
+
+  EXPECT_EQ(hwc.SetActiveConfigs({{.display_id = kPrimaryDisplay,
+                                   .config_id = hd_id,
+                                   .seamless = false}}),
+            HwcDisplay::ConfigError::kNone);
+  EXPECT_EQ(hwc.GetVsyncPeriodTimingChangedCount(), 0);
 }
 
 // Pins the HwcDisplay contract for a same-group (seamless) config change whose

@@ -2363,14 +2363,34 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args) {
     }
   }
   if (a_args.display_mode) {
-    // Get the vsync period before updating active_config_id.
-    uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
+    // Capture the previous vsync period and any tracked hardware timestamp
+    // before clearing staged mode tracking and updating active_config_id_.
+    const uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
+    const uint32_t next_vperiod_ns = a_args.display_mode->GetVSyncPeriodNs();
+    const bool notify_vsync_timing_changed = a_args.seamless &&
+                                             prev_vperiod_ns !=
+                                                 next_vperiod_ns &&
+                                             IsVsyncTimestampTrackingEnabled();
+    const std::optional<int64_t>
+        last_vsync_ts = vsync_worker_ ? vsync_worker_->GetLastVsyncTimestamp()
+                                      : std::nullopt;
     ClearStagedModeConfig();
-    uint32_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
-    if (last_vsync_ts != 0) {
-      hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
-                                                      last_vsync_ts +
-                                                          prev_vperiod_ns);
+    if (notify_vsync_timing_changed && vsync_worker_) {
+      // Synthesize or advance the applied vblank timestamp via
+      // GetNextVsyncTimestamp() when VSyncWorker has no fresh hardware sample
+      // or its last captured sample has already elapsed (e.g. under PSR/idle).
+      const int64_t now_ns = ResourceManager::GetTimeMonotonicNs();
+      int64_t new_vsync_applied_time_ns = 0;
+      if (last_vsync_ts.has_value() &&
+          *last_vsync_ts + static_cast<int64_t>(prev_vperiod_ns) > now_ns) {
+        new_vsync_applied_time_ns = *last_vsync_ts +
+                                    static_cast<int64_t>(prev_vperiod_ns);
+      } else {
+        new_vsync_applied_time_ns = vsync_worker_->GetNextVsyncTimestamp(
+            now_ns);
+      }
+      hwc_->SendVsyncPeriodTimingChangedEventToClient(
+          handle_, new_vsync_applied_time_ns);
     }
 
     // If display_config_id is nullopt that indicates a logic error.
@@ -2382,7 +2402,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args) {
     if (!a_args.seamless) {
       link_recovery_modeset_required_ = false;
     }
-    vsync_worker_->SetVsyncPeriodNs(a_args.display_mode->GetVSyncPeriodNs());
+    vsync_worker_->SetVsyncPeriodNs(next_vperiod_ns);
     // When a modeset commit is executed alongside a power transition (such as
     // CreateModesetCommit() rather than a seamless frame-update modeset that
     // already carries the client's validated composition), invalidate the

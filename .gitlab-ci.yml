@@ -20,6 +20,9 @@ variables:
   FDO_UPSTREAM_REPO: "drm-hwcomposer/drm-hwcomposer"
   CUTTLEFISH_TARBALL: "cuttlefish.tar.xz"
   ANDROID_TOOLS_TARBALL: "android_tools.tar.xz"
+  CUTTLEFISH_ZST_TARBALL: "cuttlefish.tar.zst"
+  ANDROID_BUILD_TOOLS_TARBALL: "android_build_tools.tar.zst"
+  ANDROID_CTS_TARBALL: "android_cts.tar.zst"
   TOOLS_DIR: "android-tools"
   BINARIES_DIR: "android-binaries"
   RESULTS_DIR: "${CI_PROJECT_DIR}/results"
@@ -122,6 +125,9 @@ android-cts:
   stage: android
   extends:
     .use-ubuntu/x86_64_android
+  parallel:
+    matrix:
+      - CTS_SHARD: [display, graphics]
   script:
     - "${CI_PROJECT_DIR}/.ci/android/cts-runner.sh"
   needs:
@@ -160,60 +166,6 @@ vkms-hotplugs:
     .use-ubuntu/x86_64_android
   script:
     - "${CI_PROJECT_DIR}/.ci/android/vkms-hotplugs.sh"
-  needs:
-    - job: build_x86_64
-      artifacts: true
-    - job: ubuntu/x86_64_android
-  artifacts:
-    paths:
-      - "${RESULTS_DIR}"
-    when: always
-    expire_in: 1 week
-  tags:
-    - kvm
-
-vts-multi-display:
-  stage: android
-  extends:
-    .use-ubuntu/x86_64_android
-  script:
-    - "${CI_PROJECT_DIR}/.ci/android/multi-display.sh"
-  needs:
-    - job: build_x86_64
-      artifacts: true
-    - job: ubuntu/x86_64_android
-  artifacts:
-    paths:
-      - "${RESULTS_DIR}"
-    when: always
-    expire_in: 1 week
-  tags:
-    - kvm
-
-vts-headless:
-  stage: android
-  extends:
-    .use-ubuntu/x86_64_android
-  script:
-    - "${CI_PROJECT_DIR}/.ci/android/headless.sh"
-  needs:
-    - job: build_x86_64
-      artifacts: true
-    - job: ubuntu/x86_64_android
-  artifacts:
-    paths:
-      - "${RESULTS_DIR}"
-    when: always
-    expire_in: 1 week
-  tags:
-    - kvm
-
-vts-writeback:
-  stage: android
-  extends:
-    .use-ubuntu/x86_64_android
-  script:
-    - "${CI_PROJECT_DIR}/.ci/android/writeback.sh"
   needs:
     - job: build_x86_64
       artifacts: true

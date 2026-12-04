@@ -13,8 +13,9 @@ source "${FDO_CI_BASH_HELPERS}"
 : "${RESULTS_DIR:=${CI_PROJECT_DIR}/results}"
 RESULTS_DIR="$(realpath -m "${RESULTS_DIR}")"
 : "${CI_JOB_ID:=$$}"
-: "${CUTTLEFISH_TARBALL:=cuttlefish.tar.xz}"
-: "${ANDROID_TOOLS_TARBALL:=android_tools.tar.xz}"
+: "${CUTTLEFISH_ZST_TARBALL:=cuttlefish.tar.zst}"
+: "${ANDROID_BUILD_TOOLS_TARBALL:=android_build_tools.tar.zst}"
+: "${ANDROID_CTS_TARBALL:=android_cts.tar.zst}"
 : "${TOOLS_DIR:=android-tools}"
 : "${BINARIES_DIR:=android-binaries}"
 
@@ -87,12 +88,30 @@ function safe_adb() {
   start_time=$(date +%s)
 
   while true; do
+    local fail_detail=""
     if [ "${1:-}" = "root" ]; then
-      local root_out
-      root_out=$(adb root 2>&1)
-      if [ $? -eq 0 ] || [[ "$root_out" =~ "already running as root" ]]; then
-        adb wait-for-device
-        return 0
+      local root_out=""
+      local root_rc=0
+      root_out=$(adb root 2>&1) || root_rc=$?
+      root_out=$(printf '%s' "$root_out" | tr '\r\n\t' '   ' | tr -s ' ' | sed -e 's/^ //; s/ $//')
+      if [ "$root_rc" -eq 0 ] || [[ "$root_out" =~ "already running as root" ]]; then
+        local wait_now wait_rem wait_rc=0
+        wait_now=$(date +%s)
+        wait_rem=$(( timeout - (wait_now - start_time) ))
+        if (( wait_rem > 0 )); then
+          timeout "${wait_rem}" adb wait-for-device || wait_rc=$?
+          if [ "$wait_rc" -eq 0 ]; then
+            return 0
+          elif [ "$wait_rc" -eq 124 ]; then
+            fail_detail=" (wait-for-device timed out)"
+          else
+            fail_detail=" (wait-for-device exited ${wait_rc})"
+          fi
+        else
+          fail_detail=" (timeout exceeded before wait-for-device)"
+        fi
+      elif [ -n "$root_out" ]; then
+        fail_detail=" (${root_out})"
       fi
     else
       if adb "$@"; then
@@ -103,13 +122,18 @@ function safe_adb() {
     local current_time
     current_time=$(date +%s)
     if (( current_time - start_time >= timeout )); then
-      echo "ERROR: 'adb $*' failed after ${timeout}s" >&2
+      echo "ERROR: 'adb $*' failed${fail_detail} after ${timeout}s" >&2
       return 1
     fi
 
-    echo "WARNING: 'adb $*' failed, retrying in ${delay}s (elapsed: $((current_time - start_time))s / ${timeout}s)..." >&2
+    echo "WARNING: 'adb $*' failed${fail_detail}, retrying in ${delay}s (elapsed: $((current_time - start_time))s / ${timeout}s)..." >&2
     sleep "$delay"
-    adb wait-for-device || true
+    local retry_now retry_rem
+    retry_now=$(date +%s)
+    retry_rem=$(( timeout - (retry_now - start_time) ))
+    if (( retry_rem > 0 )); then
+      timeout "${retry_rem}" adb wait-for-device || true
+    fi
   done
 }
 
@@ -170,20 +194,16 @@ rm -rf --preserve-root "${CVD_WORK_DIR}"
 mkdir -p "${CVD_WORK_DIR}" "${CVD_TMP_DIR}"
 export TMPDIR="${CVD_TMP_DIR}"
 
+ZSTD_DECOMPRESS="zstd -d"
+
 fdo_log_section_start_collapsed get_cuttlefish "get_cuttlefish"
-tar xf "/${CUTTLEFISH_TARBALL}" -C "${CVD_WORK_DIR}"
+tar -I "${ZSTD_DECOMPRESS}" -xf "/${CUTTLEFISH_ZST_TARBALL}" -C "${CVD_WORK_DIR}"
 fdo_log_section_end get_cuttlefish
 
 fdo_log_section_start_collapsed get_tools "get_tools"
+tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_BUILD_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}"
 if [ "${NEED_ANDROID_CTS:-0}" = "1" ]; then
-  tar xf "/${ANDROID_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}" \
-    --exclude="${TOOLS_DIR}/cuttlefish-*.deb"
-else
-  # Non-CTS VTS/VKMS jobs only need build-tools and JDK to repack and sign the
-  # test APEX; skip decompressing the ~650 MB CTS testcases payload.
-  tar xf "/${ANDROID_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}" \
-    "${TOOLS_DIR}/build-tools" \
-    "${TOOLS_DIR}/android-cts/jdk"
+  tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_CTS_TARBALL}" -C "${CVD_WORK_DIR}"
 fi
 cp "/${BINARIES_DIR}/apexer" "${TOOLS_ROOT}/build-tools/"
 fdo_log_section_end get_tools
@@ -318,32 +338,28 @@ fdo_log_section_end push_new_apex
 
 # Define helper to wait for critical services with a timeout
 function wait_for_services() {
-  # If this service is missing, cts-tradefed will fail device pretests
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep window)" = "" ] ; do sleep 1; done
-  echo "window ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep lock_settings)" = "" ] ; do sleep 1; done
-  echo "lock_settings ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep display)" = "" ] ; do sleep 1; done
-  echo "display ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep input)" = "" ] ; do sleep 1; done
-  echo "input ok"
-
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep logcat)" = "" ] ; do sleep 1; done
-  echo "logcat ok"
-
-  # package manager and boot completion are needed before CTS/VTS can install APKs
-  while [ "$(adb shell dumpsys -l 2>/dev/null | grep -E '^  package[[:space:]]*$')" = "" ]; do sleep 1; done
-  echo "package ok"
-
-  until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do sleep 1; done
-  echo "boot_completed ok"
+  # Poll all critical services and boot completion in a single adb shell session
+  # to avoid repeated host-to-guest round trips.
+  until adb shell '
+    while true; do
+      svcs=$(dumpsys -l 2>/dev/null)
+      boot=$(getprop sys.boot_completed 2>/dev/null | tr -d "\r")
+      if printf "%s\n" "$svcs" | grep -q "window" &&
+         printf "%s\n" "$svcs" | grep -q "lock_settings" &&
+         printf "%s\n" "$svcs" | grep -q "display" &&
+         printf "%s\n" "$svcs" | grep -q "input" &&
+         printf "%s\n" "$svcs" | grep -q "logcat" &&
+         printf "%s\n" "$svcs" | grep -qE "^  package[[:space:]]*$" &&
+         [ "$boot" = "1" ]; then
+        echo "all critical services and boot_completed ok"
+        exit 0
+      fi
+      sleep 1
+    done
+  '; do
+    sleep 1
+  done
 }
 
 export -f wait_for_services
 timeout -k 30s 15m bash -c wait_for_services
-
-# Look for other missing services
-adb shell dumpsys > /dev/null
