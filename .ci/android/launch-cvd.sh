@@ -194,16 +194,14 @@ rm -rf --preserve-root "${CVD_WORK_DIR}"
 mkdir -p "${CVD_WORK_DIR}" "${CVD_TMP_DIR}"
 export TMPDIR="${CVD_TMP_DIR}"
 
-ZSTD_DECOMPRESS="zstd -d"
-
 fdo_log_section_start_collapsed get_cuttlefish "get_cuttlefish"
-tar -I "${ZSTD_DECOMPRESS}" -xf "/${CUTTLEFISH_ZST_TARBALL}" -C "${CVD_WORK_DIR}"
+tar --zstd -xf "/${CUTTLEFISH_ZST_TARBALL}" -C "${CVD_WORK_DIR}"
 fdo_log_section_end get_cuttlefish
 
 fdo_log_section_start_collapsed get_tools "get_tools"
-tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_BUILD_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}"
+tar --zstd -xf "/${ANDROID_BUILD_TOOLS_TARBALL}" -C "${CVD_WORK_DIR}"
 if [ "${NEED_ANDROID_CTS:-0}" = "1" ]; then
-  tar -I "${ZSTD_DECOMPRESS}" -xf "/${ANDROID_CTS_TARBALL}" -C "${CVD_WORK_DIR}"
+  tar --zstd -xf "/${ANDROID_CTS_TARBALL}" -C "${CVD_WORK_DIR}"
 fi
 cp "/${BINARIES_DIR}/apexer" "${TOOLS_ROOT}/build-tools/"
 fdo_log_section_end get_tools
@@ -330,8 +328,8 @@ popd
 # wait-for-device with a 3-minute timeout so a wedged Cuttlefish vsock/adbd
 # fails fast and triggers automatic job retry instead of stalling for 60m.
 adb logcat -c
-adb reboot
-sleep 2
+timeout -k 10s 60s adb reboot
+timeout -k 10s 30s adb wait-for-disconnect
 timeout -k 10s 3m adb wait-for-device
 adb devices
 fdo_log_section_end push_new_apex
@@ -363,3 +361,15 @@ function wait_for_services() {
 
 export -f wait_for_services
 timeout -k 30s 15m bash -c wait_for_services
+
+HOST_HWC3_OUT="$(sha256sum "${HWC3_BINARY}")"
+HOST_HWC3_SHA="${HOST_HWC3_OUT%%[[:space:]]*}"
+GUEST_HWC3_BIN="/apex/com.android.hardware.graphics.composer/bin/hw/android.hardware.composer.hwc3-service.drm"
+GUEST_HWC3_OUT="$(safe_adb -t 30 shell sha256sum "${GUEST_HWC3_BIN}")"
+GUEST_HWC3_OUT="${GUEST_HWC3_OUT//$'\r'/}"
+GUEST_HWC3_SHA="${GUEST_HWC3_OUT%%[[:space:]]*}"
+if [ -z "${HOST_HWC3_SHA}" ] || [ "${HOST_HWC3_SHA}" != "${GUEST_HWC3_SHA}" ]; then
+  echo "ERROR: Active guest HWC3 binary SHA (${GUEST_HWC3_SHA:-<empty>}) does not match built binary (${HOST_HWC3_SHA:-<empty>})" >&2
+  exit 1
+fi
+echo "Verified active guest HWC3 binary SHA: ${GUEST_HWC3_SHA}"

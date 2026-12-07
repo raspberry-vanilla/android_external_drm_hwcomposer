@@ -80,6 +80,52 @@ def extract_meson_srcs(repo_root: str) -> set[str]:
   return srcs
 
 
+def extract_gitlab_cts_shards(gitlab_ci_text: str) -> set[str]:
+  block_match = re.search(
+      r"^android-cts:\n((?:[ \t]+.*\n|\n)*)", gitlab_ci_text, re.MULTILINE
+  )
+  if not block_match:
+    raise RuntimeError("Could not find android-cts job in .gitlab-ci.yml")
+  block = block_match.group(1)
+
+  inline_match = re.search(
+      r"^[ \t]*-[ \t]+CTS_SHARD:[ \t]*\[([^\]]+)\]", block, re.MULTILINE
+  )
+  if inline_match:
+    return {
+        item.strip().strip("'\"")
+        for item in inline_match.group(1).split(",")
+        if item.strip().strip("'\"")
+    }
+
+  multiline_match = re.search(
+      r"^[ \t]*-[ \t]+CTS_SHARD:[ \t]*(?:#[^\n]*)?\n((?:[ \t]+-[ \t]+[^\n]+\n|[ \t]*#[^\n]*\n)+)",
+      block,
+      re.MULTILINE,
+  )
+  if multiline_match:
+    return {
+        m.strip().strip("'\"")
+        for m in re.findall(r"^[ \t]+-[ \t]+([^#\n]+)", multiline_match.group(1), re.MULTILINE)
+        if m.strip().strip("'\"")
+    }
+
+  raise RuntimeError("Could not find CTS_SHARD matrix under android-cts in .gitlab-ci.yml")
+
+
+def extract_runner_cts_shards(runner_text: str) -> set[str]:
+  map_match = re.search(
+      r"^[ \t]*declare\s+-A\s+CTS_SHARD_MODULES=\((.*?)\)",
+      runner_text,
+      re.MULTILINE | re.DOTALL,
+  )
+  if not map_match:
+    raise RuntimeError("Could not find CTS_SHARD_MODULES in .ci/android/cts-runner.sh")
+  return set(
+      re.findall(r"^[ \t]*\[([a-z0-9_-]+)\]=", map_match.group(1), re.MULTILINE)
+  )
+
+
 def main() -> int:
   repo_root = sys.argv[1] if len(sys.argv) > 1 else "."
   bp_path = os.path.join(repo_root, "Android.bp")
@@ -148,6 +194,24 @@ def main() -> int:
         f" {missing_in_bp}"
     )
 
+  # 4. Check that CTS_SHARD matrix values in .gitlab-ci.yml match CTS_SHARD_MODULES in .ci/android/cts-runner.sh
+  gitlab_ci_path = os.path.join(repo_root, ".gitlab-ci.yml")
+  cts_runner_path = os.path.join(repo_root, ".ci", "android", "cts-runner.sh")
+  with open(gitlab_ci_path, "r", encoding="utf-8") as f:
+    gitlab_shards = extract_gitlab_cts_shards(f.read())
+  with open(cts_runner_path, "r", encoding="utf-8") as f:
+    runner_shards = extract_runner_cts_shards(f.read())
+  if not gitlab_shards:
+    errors.append("CTS_SHARD matrix in .gitlab-ci.yml is empty")
+  if not runner_shards:
+    errors.append("CTS_SHARD_MODULES in .ci/android/cts-runner.sh is empty")
+  if gitlab_shards != runner_shards:
+    errors.append(
+        "CTS shard mismatch between .gitlab-ci.yml"
+        f" ({sorted(gitlab_shards)}) and .ci/android/cts-runner.sh"
+        f" ({sorted(runner_shards)})"
+    )
+
   if errors:
     for err in errors:
       print(f"BUILD_SYNC_ERROR: {err}", file=sys.stderr)
@@ -155,7 +219,8 @@ def main() -> int:
 
   print(
       f"OK (build_sync): {len(bp_ut)} unittest srcs, {len(git_test_files)} test"
-      f" files, {len(bp_common | bp_hwc3)} common/hwc3 srcs verified."
+      f" files, {len(bp_common | bp_hwc3)} common/hwc3 srcs,"
+      f" {len(gitlab_shards)} CTS shards verified."
   )
   return 0
 

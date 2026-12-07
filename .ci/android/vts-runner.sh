@@ -59,17 +59,15 @@ function print_vkms_config() {
     esac
   }
 
-  # shellcheck disable=SC2207 # it's ok to split on spaces since filenames won't have spaces
-  local vkms_config_files=($(adb shell "find ${VKMS_DIR} \( -type f -a \( -name type -o -name status -o -name writeback -o -name enabled \) \) 2>/dev/null"))
-
   local full_path=""
   local base_name="" # (e.g., type or status)
   local numeric_value=""
   local human_readable_value=""
 
-  for full_path in "${vkms_config_files[@]}"; do
+  while IFS='=' read -r full_path numeric_value; do
+    [ -n "$full_path" ] || continue
+    numeric_value="${numeric_value//[[:space:]]/}"
     base_name="${full_path##*/}"
-    numeric_value="$(adb shell "cat '$full_path' 2>/dev/null | tr -d '\r' | tr -d '[:space:]'")"
     human_readable_value="$numeric_value"
 
     case "$full_path" in
@@ -107,7 +105,9 @@ function print_vkms_config() {
     esac
 
     echo "$full_path: $human_readable_value"
-  done
+  done < <(
+    adb shell "find ${VKMS_DIR} -type f \( -name type -o -name status -o -name writeback -o -name enabled \) 2>/dev/null | sort | while IFS= read -r f; do v=''; IFS= read -r v 2>/dev/null < \"\$f\" || true; printf '%s=%s\n' \"\$f\" \"\$v\"; done" | tr -d '\r'
+  )
 }
 
 function stop_hwc() {
@@ -259,7 +259,7 @@ function run_vts() {
   fi
   adb logcat -d > "${RESULTS_DIR}/logcat_${test_name}.txt" || true
   if [[ "$TIMED_OUT" -ne 0 ]]; then
-    adb shell "pkill -9 -f VtsHalGraphicsComposer3_TargetTest >/dev/null 2>&1 || true"
+    adb shell "pkill -l 9 -f '[V]tsHalGraphicsComposer3_TargetTest' >/dev/null 2>&1 || true"
   fi
 
   adb pull "/data/local/tmp/${results_log}" "${RESULTS_DIR}"
