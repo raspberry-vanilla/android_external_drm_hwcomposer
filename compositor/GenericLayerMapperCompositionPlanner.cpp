@@ -39,6 +39,14 @@ namespace android::drm_hwcomposer {
 
 namespace {
 
+// Sort from lowest (front) to highest Z.
+void SortLayerMappingAscendingZ(std::vector<LayerMapping>& layers) {
+  std::stable_sort(layers.begin(), layers.end(),
+                   [](const LayerMapping& lhs, const LayerMapping& rhs) {
+                     return lhs.layer->GetZOrder() < rhs.layer->GetZOrder();
+                   });
+}
+
 std::vector<LayerMapping> CreateZOrderedLayerMapping(
     const std::vector<const HwcLayer*>& layers) {
   std::vector<LayerMapping> mapping;
@@ -47,12 +55,8 @@ std::vector<LayerMapping> CreateZOrderedLayerMapping(
     mapping.push_back({layer, CompositionType::kInvalid});
   }
 
-  // Sort from lowest to highest Z.
   // This is likely a no-op as the layers are passed in sorted.
-  std::stable_sort(mapping.begin(), mapping.end(),
-                   [](const LayerMapping& lhs, const LayerMapping& rhs) {
-                     return lhs.layer->GetZOrder() < rhs.layer->GetZOrder();
-                   });
+  SortLayerMappingAscendingZ(mapping);
 
   return mapping;
 }
@@ -130,6 +134,27 @@ CompositionPlanner::ValidatedComposition CreateValidatedComposition(
       {.composition_types = ToCompositionTypes(test_layers),
        .punch_out_layers = ToPunchedOutLayers(test_layers)};
   return validated_composition;
+}
+
+std::vector<LayerMapping> CreateLayerMappings(
+    const CompositionPlanner::ValidatedComposition& composition) {
+  std::vector<LayerMapping> layers;
+  for (const auto& [layer, ctype] : composition.composition_types) {
+    const bool is_hole_punched = std::find(composition.punch_out_layers.begin(),
+                                           composition.punch_out_layers.end(),
+                                           layer) !=
+                                 composition.punch_out_layers.end();
+
+    layers.push_back({
+        .layer = layer,
+        .composition_type = ctype,
+        .is_hole_punch_candidate = is_hole_punched,
+    });
+  }
+
+  SortLayerMappingAscendingZ(layers);
+
+  return layers;
 }
 
 // If >= 0, then the mapping described by |layers| is valid.
@@ -264,8 +289,15 @@ GenericLayerMapperCompositionPlanner::ValidateDisplay(
             display->GetLastPresentedComposition(),
             ValidationRequestContext(*display, hwclayers));
     if (last_presented) {
-      return {.composition = std::move(*last_presented),
-              .short_circuited = true};
+      const auto validated = backend_validator_
+                                 ? backend_validator_(
+                                       CreateLayerMappings(*last_presented))
+                                 : true;
+      if (validated) {
+        return {.composition = std::move(*last_presented),
+                .short_circuited = true};
+      }
+      // Last presented plan will fail to present, so create a new mapping.
     }
   }
 
