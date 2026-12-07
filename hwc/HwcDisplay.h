@@ -125,6 +125,10 @@ class HwcDisplay : public ICompositorDisplay {
   bool HasHdrOutput() const;
   auto GetClientTargetFormat() const -> BufferFormat;
 
+  auto GetColorMode() const -> ColorMode {
+    return color_mode_;
+  }
+
   auto GetColorTransformMatrix() const
       -> std::shared_ptr<const HalColorTransformMatrix> override {
     return color_matrix_;

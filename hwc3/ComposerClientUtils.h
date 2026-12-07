@@ -58,6 +58,9 @@ auto ToPixelFormat(::android::drm_hwcomposer::BufferFormat format)
 auto ToDataspace(::android::drm_hwcomposer::HwcColorspace colorspace)
     -> common::Dataspace;
 
+auto ToClientTargetDataspace(::android::drm_hwcomposer::ColorMode color_mode)
+    -> common::Dataspace;
+
 auto ToAlphaInterpretation(::android::drm_hwcomposer::AlphaInterpretation alpha)
     -> common::AlphaInterpretation;
 
