@@ -70,6 +70,7 @@
 #include "drm/DrmDevice.h"
 #include "drm/DrmDisplayPipeline.h"
 #include "drm/DrmFbImporter.h"
+#include "drm/DrmHwc.h"
 #include "drm/ResourceManager.h"
 #include "hwc/HwcDisplay.h"
 #include "hwc/HwcDisplayConfigs.h"
@@ -272,22 +273,44 @@ void FillOpaqueBlack(void* dst, size_t size_bytes, uint32_t drm_format) {
   FillPixelPattern(dst, size_bytes, black_pixel);
 }
 
+template <typename Fn>
+bool WithLockedDisplay(HwcDisplay* display, DrmHwc* hwc, Fn&& fn) {
+  if (display == nullptr) {
+    return false;
+  }
+  if (hwc == nullptr) {
+    return std::forward<Fn>(fn)(*display);
+  }
+  std::scoped_lock main_lock(hwc->GetResMan().GetMainLock());
+  auto locked_display = hwc->GetMutableDisplay(display->GetHandle());
+  if (!locked_display) {
+    ALOGE("EarlyBootAnimation: Display %" PRIu64 " is not registered",
+          display->GetHandle());
+    return false;
+  }
+  if (&locked_display->Get() != display) {
+    ALOGE("EarlyBootAnimation: Display %" PRIu64 " pointer mismatch",
+          display->GetHandle());
+    return false;
+  }
+  return std::forward<Fn>(fn)(locked_display->Get());
+}
+
 }  // namespace
 
 std::unique_ptr<EarlyBootAnimation> EarlyBootAnimation::CreateInstance(
-    HwcDisplay* display, ResourceManager* res_man) {
+    HwcDisplay* display, DrmHwc* hwc) {
   auto anim = std::unique_ptr<EarlyBootAnimation>(
-      new EarlyBootAnimation(display, res_man));
+      new EarlyBootAnimation(display, hwc));
   if (!anim->Init()) {
     return nullptr;
   }
   return anim;
 }
 
-EarlyBootAnimation::EarlyBootAnimation(HwcDisplay* display,
-                                       ResourceManager* res_man)
+EarlyBootAnimation::EarlyBootAnimation(HwcDisplay* display, DrmHwc* hwc)
     : display_(display),
-      res_man_(res_man),
+      hwc_(hwc),
       animation_path_(Properties::EarlyBootAnimationPath()) {
 }
 
@@ -354,81 +377,77 @@ bool EarlyBootAnimation::Start() {
   }
 
   float vrefresh = 0.0F;
-  {
-    std::unique_lock<std::mutex> main_lock;
-    if (res_man_ != nullptr) {
-      main_lock = std::unique_lock<std::mutex>(res_man_->GetMainLock());
-    }
-
-    if (display_->IsInHeadlessMode()) {
-      ALOGE("EarlyBootAnimation: No display configured");
-      main_lock.unlock();
-      Stop();
-      return false;
-    }
-
-    display_->SetBootAnimationState(HwcDisplay::BootAnimationState::kActive);
-    // Power on display pipeline before config selection so early frames are
-    // actively scanned out to panel.
-    display_->SetPowerMode(HwcDisplay::PowerMode::kOn);
-    const auto brightness_nits = static_cast<float>(
-        Properties::EarlyBootAnimationBrightnessNits());
-    const float max_lum = display_->GetMaxLuminance();
-    const float brightness = std::clamp(brightness_nits / max_lum,
-                                        kMinBrightness, kMaxBrightness);
-    display_->SetBrightness(brightness);
-    display_->SetBrightnessNits(brightness_nits);
-    const HwcDisplayConfig* current_config = display_->GetCurrentConfig();
-    if (current_config == nullptr) {
-      ALOGE("EarlyBootAnimation: No current display config");
-      main_lock.unlock();
-      Stop();
-      return false;
-    }
-    ConfigId best_config_id = SelectBestConfig(current_config,
-                                               display_->GetDisplayConfigs(),
-                                               static_cast<float>(header_.fps));
-
-    ALOGD("EarlyBootAnimation: Existing config is %u (%ux%u @ %.2f Hz)",
-          current_config->id, current_config->mode.GetRawMode().hdisplay,
-          current_config->mode.GetRawMode().vdisplay,
-          current_config->mode.GetVRefresh());
-    if (best_config_id != current_config->id) {
-      const auto set_config_err = display_->SetConfig(best_config_id);
-      if (set_config_err != HwcDisplay::ConfigError::kNone) {
-        ALOGW(
-            "EarlyBootAnimation: Failed to switch to config %u, continuing "
-            "with config %u: err=%d",
-            best_config_id, current_config->id,
-            static_cast<int>(set_config_err));
-      } else {
-        current_config = display_->GetCurrentConfig();
-        if (current_config == nullptr) {
-          ALOGE(
-              "EarlyBootAnimation: No current display config after SetConfig");
-          main_lock.unlock();
-          Stop();
+  const bool initialized = WithLockedDisplay(
+      display_, hwc_, [this, &vrefresh](HwcDisplay& display) -> bool {
+        if (display.IsInHeadlessMode()) {
+          ALOGE("EarlyBootAnimation: No display configured");
           return false;
         }
-        ALOGD("EarlyBootAnimation: New config is %u (%ux%u @ %.2f Hz)",
+
+        display.SetBootAnimationState(HwcDisplay::BootAnimationState::kActive);
+        // Power on display pipeline before config selection so early frames
+        // are actively scanned out to panel.
+        display.SetPowerMode(HwcDisplay::PowerMode::kOn);
+        const auto brightness_nits = static_cast<float>(
+            Properties::EarlyBootAnimationBrightnessNits());
+        const float max_lum = display.GetMaxLuminance();
+        const float brightness = std::clamp(brightness_nits / max_lum,
+                                            kMinBrightness, kMaxBrightness);
+        display.SetBrightness(brightness);
+        display.SetBrightnessNits(brightness_nits);
+        const HwcDisplayConfig* current_config = display.GetCurrentConfig();
+        if (current_config == nullptr) {
+          ALOGE("EarlyBootAnimation: No current display config");
+          return false;
+        }
+        ConfigId best_config_id = SelectBestConfig(current_config,
+                                                   display.GetDisplayConfigs(),
+                                                   static_cast<float>(
+                                                       header_.fps));
+
+        ALOGD("EarlyBootAnimation: Existing config is %u (%ux%u @ %.2f Hz)",
               current_config->id, current_config->mode.GetRawMode().hdisplay,
               current_config->mode.GetRawMode().vdisplay,
               current_config->mode.GetVRefresh());
-      }
-    }
+        if (best_config_id != current_config->id) {
+          const auto set_config_err = display.SetConfig(best_config_id);
+          if (set_config_err != HwcDisplay::ConfigError::kNone) {
+            ALOGW(
+                "EarlyBootAnimation: Failed to switch to config %u, continuing "
+                "with config %u: err=%d",
+                best_config_id, current_config->id,
+                static_cast<int>(set_config_err));
+          } else {
+            current_config = display.GetCurrentConfig();
+            if (current_config == nullptr) {
+              ALOGE(
+                  "EarlyBootAnimation: No current display config after "
+                  "SetConfig");
+              return false;
+            }
+            ALOGD("EarlyBootAnimation: New config is %u (%ux%u @ %.2f Hz)",
+                  current_config->id,
+                  current_config->mode.GetRawMode().hdisplay,
+                  current_config->mode.GetRawMode().vdisplay,
+                  current_config->mode.GetVRefresh());
+          }
+        }
 
-    // Match sleep duration to the panel's actual refresh rate to avoid clock
-    // drift (e.g. 59.94Hz), and use multiplier for high refresh panels (e.g.
-    // 120Hz).
-    vrefresh = current_config->mode.GetVRefresh();
-    frame_duration_ = CalculateFrameDuration(vrefresh, header_.fps);
+        // Match sleep duration to the panel's actual refresh rate to avoid
+        // clock drift (e.g. 59.94Hz), and use multiplier for high refresh
+        // panels (e.g. 120Hz).
+        vrefresh = current_config->mode.GetVRefresh();
+        frame_duration_ = CalculateFrameDuration(vrefresh, header_.fps);
 
-    if (!AllocateBuffers(header_.format, current_config)) {
-      ALOGE("EarlyBootAnimation: Failed to allocate buffers");
-      main_lock.unlock();
-      Stop();
-      return false;
-    }
+        if (!AllocateBuffers(header_.format, current_config)) {
+          ALOGE("EarlyBootAnimation: Failed to allocate buffers");
+          return false;
+        }
+        return true;
+      });
+  if (!initialized) {
+    Stop();
+    return false;
   }
 
   float effective_fps = (frame_duration_.count() > 0)
@@ -595,20 +614,22 @@ void EarlyBootAnimation::Stop() {
     }
 
     fd_.reset();
-    {
-      std::unique_lock<std::mutex> main_lock;
-      if (display_ != nullptr && res_man_ != nullptr) {
-        main_lock = std::unique_lock<std::mutex>(res_man_->GetMainLock());
-      }
-      // Wait for any in-flight non-blocking pageflip to latch at vblank before
-      // destroying the dumb buffers and DRM framebuffers in FreeBuffers().
-      WaitForLastFrame();
-      FreeBuffers(/*defer_front_buffer=*/true);
-      if (display_ != nullptr && display_->GetBootAnimationState() ==
-                                     HwcDisplay::BootAnimationState::kActive) {
-        display_->SetBootAnimationState(
-            HwcDisplay::BootAnimationState::kCleanup);
-      }
+    const bool
+        locked = WithLockedDisplay(display_, hwc_, [this](HwcDisplay& display) {
+          // Wait for any in-flight non-blocking pageflip to latch at vblank
+          // before destroying the dumb buffers and DRM framebuffers in
+          // FreeBuffers().
+          WaitForLastFrame();
+          FreeBuffers(/*defer_front_buffer=*/true);
+          if (display.GetBootAnimationState() ==
+              HwcDisplay::BootAnimationState::kActive) {
+            display.SetBootAnimationState(
+                HwcDisplay::BootAnimationState::kCleanup);
+          }
+          return true;
+        });
+    if (!locked) {
+      FreeBuffers(/*defer_front_buffer=*/false, /*display_accessible=*/false);
     }
     Properties::SetEarlyBootAnimationCompleted(true);
     ALOGD("EarlyBootAnimation: Stopped");
@@ -1060,64 +1081,68 @@ bool EarlyBootAnimation::PresentFrame(int back_idx, uint32_t frame_count) {
     return false;
   }
 
-  std::unique_lock<std::mutex> main_lock;
-  if (res_man_ != nullptr) {
-    main_lock = std::unique_lock<std::mutex>(res_man_->GetMainLock());
-  }
+  return WithLockedDisplay(
+      display_, hwc_,
+      [this, back_idx, frame_count](HwcDisplay& display) -> bool {
+        if (display.IsInHeadlessMode()) {
+          ALOGE(
+              "EarlyBootAnimation: Attempting to present frames on headless "
+              "display");
+          return false;
+        }
 
-  if (display_->IsInHeadlessMode()) {
-    ALOGE(
-        "EarlyBootAnimation: Attempting to present frames on headless display");
-    return false;
-  }
+        const HwcDisplayConfig* current_config = display.GetCurrentConfig();
+        if (current_config == nullptr) {
+          ALOGE("EarlyBootAnimation: No active display config for frame %u",
+                frame_count);
+          return false;
+        }
 
-  const HwcDisplayConfig* current_config = display_->GetCurrentConfig();
-  if (current_config == nullptr) {
-    ALOGE("EarlyBootAnimation: No active display config for frame %u",
-          frame_count);
-    return false;
-  }
+        // For Gralloc-allocated buffers (Qualcomm SDM), delegate to the staged
+        // composition path.
+        if (buffers_[back_idx].gralloc_handle != nullptr) {
+          return ValidateAndPresentFrame(back_idx, frame_count);
+        }
 
-  // For Gralloc-allocated buffers (Qualcomm SDM), delegate to the staged
-  // composition path.
-  if (buffers_[back_idx].gralloc_handle != nullptr) {
-    return ValidateAndPresentFrame(back_idx, frame_count);
-  }
+        // Non-gralloc path: direct KMS Atomic Commit for DRM dumb buffers.
+        AtomicCommitArgs
+            commit_args = display.CreateModesetCommit(current_config,
+                                                      buffers_[back_idx]
+                                                          .hwc_layer
+                                                          ->GetLayerData());
+        // CreateModesetCommit() populates both display_mode and
+        // power_mode = kOn for initial modesets. Clear both so per-frame
+        // animation updates execute as pure seamless plane pageflips rather
+        // than power-mode transitions.
+        commit_args.display_mode.reset();
+        commit_args.power_mode.reset();
+        commit_args.seamless = true;
+        commit_args.blocking = false;
 
-  // Non-gralloc path: direct KMS Atomic Commit for DRM dumb buffers.
-  AtomicCommitArgs
-      commit_args = display_
-                        ->CreateModesetCommit(current_config,
-                                              buffers_[back_idx]
-                                                  .hwc_layer->GetLayerData());
-  // CreateModesetCommit() populates both display_mode and power_mode = kOn for
-  // initial modesets. Clear both so per-frame animation updates execute as
-  // pure seamless plane pageflips rather than power-mode transitions.
-  commit_args.display_mode.reset();
-  commit_args.power_mode.reset();
-  commit_args.seamless = true;
-  commit_args.blocking = false;
+        if (!commit_args.composition) {
+          ALOGE(
+              "EarlyBootAnimation: Failed to create composition plan for "
+              "frame %u",
+              frame_count);
+          return false;
+        }
 
-  if (!commit_args.composition) {
-    ALOGE("EarlyBootAnimation: Failed to create composition plan for frame %u",
-          frame_count);
-    return false;
-  }
+        // Initial secondary buffers skipped waiting before memcpy so CPU
+        // preparation could overlap with scanout; wait here before submitting
+        // the next DRM_MODE_ATOMIC_NONBLOCK commit to avoid -EBUSY on the
+        // active CRTC.
+        if (frame_count > 0 && frame_count < buffers_.size()) {
+          WaitForLastFrame();
+        }
 
-  // Initial secondary buffers skipped waiting before memcpy so CPU preparation
-  // could overlap with scanout; wait here before submitting the next
-  // DRM_MODE_ATOMIC_NONBLOCK commit to avoid -EBUSY on the active CRTC.
-  if (frame_count > 0 && frame_count < buffers_.size()) {
-    WaitForLastFrame();
-  }
-
-  auto result = display_->ExecuteAtomicCommit(commit_args);
-  if (!result.IsSuccess()) {
-    ALOGE("EarlyBootAnimation: Failed to commit frame %u, error_code=%d",
-          frame_count, result.GetStatus().error_code);
-    return false;
-  }
-  return true;
+        auto result = display.ExecuteAtomicCommit(commit_args);
+        if (!result.IsSuccess()) {
+          ALOGE("EarlyBootAnimation: Failed to commit frame %u, error_code=%d",
+                frame_count, result.GetStatus().error_code);
+          return false;
+        }
+        return true;
+      });
 }
 
 void EarlyBootAnimation::WaitForLastFrame() const {
@@ -1560,11 +1585,14 @@ ConfigId EarlyBootAnimation::SelectBestConfig(
   return current->id;
 }
 
-void EarlyBootAnimation::FreeBuffers(bool defer_front_buffer) {
-  // Caller must hold res_man_->GetMainLock() when display_ is shared across
-  // threads.
-  if (anim_layer_created_ && display_ != nullptr) {
-    display_->DestroyLayer(kEarlyAnimLayerId);
+void EarlyBootAnimation::FreeBuffers(bool defer_front_buffer,
+                                     bool display_accessible) {
+  // Caller must hold GetMainLock() and GetMutableDisplay() when display_ is
+  // shared across threads.
+  if (anim_layer_created_) {
+    if (display_accessible && display_ != nullptr) {
+      display_->DestroyLayer(kEarlyAnimLayerId);
+    }
     anim_layer_created_ = false;
   }
   const std::optional<size_t> active_front_idx = front_buffer_idx_;
@@ -1580,7 +1608,7 @@ void EarlyBootAnimation::FreeBuffers(bool defer_front_buffer) {
     buffer.pitch = 0;
     buffer.prime_fd = -1;
 #ifdef __BIONIC__
-    if (defer_front_buffer && active_front_idx == i &&
+    if (display_accessible && defer_front_buffer && active_front_idx == i &&
         buffer.gralloc_handle != nullptr && display_ != nullptr) {
       auto cleanup = std::make_shared<
           DeferredGrallocBufferCleanup>(std::move(buffer.bi),

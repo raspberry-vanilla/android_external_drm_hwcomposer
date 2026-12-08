@@ -2006,31 +2006,48 @@ TEST_F(HwcDisplayTest,
       {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
                          DRM_MODE_TYPE_PREFERRED, "1080p60")},
       /*is_external=*/false);
-  HwcDisplay* display = CreatePrimaryDisplay();
-  display->SetPipeline(pipeline);
+  ASSERT_TRUE(hwc.BindDisplay(pipeline));
+  hwc.FinalizeDisplayBinding();
 
-  EXPECT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kActive);
-
-  // Layer destruction must NOT transition early boot animation state.
   constexpr ILayerId kLayerId1 = 1;
   constexpr ILayerId kLayerId2 = 2;
-  ASSERT_TRUE(display->CreateLayer(kLayerId1));
-  ASSERT_TRUE(display->CreateLayer(kLayerId2));
-  EXPECT_TRUE(display->DestroyLayer(kLayerId1));
-  EXPECT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kActive);
+  {
+    auto display_res = hwc.GetMutableDisplay(kPrimaryDisplay);
+    if (!display_res.has_value()) {
+      FAIL() << "Primary display not bound";
+    }
+    auto& display = display_res->Get();
+
+    EXPECT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kActive);
+
+    // Layer destruction must NOT transition early boot animation state.
+    ASSERT_TRUE(display.CreateLayer(kLayerId1));
+    ASSERT_TRUE(display.CreateLayer(kLayerId2));
+    EXPECT_TRUE(display.DestroyLayer(kLayerId1));
+    EXPECT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kActive);
+  }
 
   // Stopping early boot animation transitions kActive -> kCleanup.
   hwc.StopEarlyBootAnimation();
-  EXPECT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kCleanup);
   EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
 
-  // Next ValidateStagedComposition transitions kCleanup -> kInactive.
-  (void)display->ValidateStagedComposition();
-  EXPECT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+  {
+    auto display_res = hwc.GetMutableDisplay(kPrimaryDisplay);
+    if (!display_res.has_value()) {
+      FAIL() << "Primary display not bound";
+    }
+    auto& display = display_res->Get();
+    EXPECT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kCleanup);
+
+    // Next ValidateStagedComposition transitions kCleanup -> kInactive.
+    (void)display.ValidateStagedComposition();
+    EXPECT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+  }
+  hwc.DeinitDisplays();
 }
 
 TEST_F(HwcDisplayTest,
@@ -2145,10 +2162,16 @@ TEST_F(HwcDisplayTest,
   auto* sink = fake_device->GetFakeAtomicCommitSink();
   sink->ClearHistory();
 
-  HwcDisplay* display = CreatePrimaryDisplay();
-  ASSERT_TRUE(display->SetPipeline(pipeline));
-  ASSERT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kActive);
+  ASSERT_TRUE(hwc.BindDisplay(pipeline));
+  hwc.FinalizeDisplayBinding();
+  {
+    auto display_res = hwc.GetConstDisplay(kPrimaryDisplay);
+    if (!display_res.has_value()) {
+      FAIL() << "Primary display not bound";
+    }
+    ASSERT_EQ(display_res->Get().GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kActive);
+  }
 
   ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
   ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
@@ -2160,15 +2183,22 @@ TEST_F(HwcDisplayTest,
   const auto initial_metadata = init_args.hdr_metadata;
 
   hwc.StopEarlyBootAnimation();
-  ASSERT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kCleanup);
+  {
+    auto display_res = hwc.GetMutableDisplay(kPrimaryDisplay);
+    if (!display_res.has_value()) {
+      FAIL() << "Primary display not bound";
+    }
+    auto& display = display_res->Get();
+    ASSERT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kCleanup);
 
-  StageSingleDeviceLayer(*display, kClientFrameLayerId);
-  sink->ClearHistory();
-  ValidateAcceptAndPresent(*display);
+    StageSingleDeviceLayer(display, kClientFrameLayerId);
+    sink->ClearHistory();
+    ValidateAcceptAndPresent(display);
 
-  EXPECT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+    EXPECT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+  }
   ASSERT_EQ(sink->GetCommitHistory().size(), 1U);
   ASSERT_EQ(sink->GetCommitHistory()[0].size(), 1U);
   const auto& post_args = sink->GetCommitHistory()[0][0];
@@ -2176,6 +2206,7 @@ TEST_F(HwcDisplayTest,
   EXPECT_EQ(post_args.hdr_metadata, initial_metadata);
   EXPECT_GT(post_args.hdr_headroom.value_or(0.0F), 0.0F);
   EXPECT_FALSE(post_args.display_mode.has_value());
+  hwc.DeinitDisplays();
 }
 
 TEST_F(HwcDisplayTest, EarlyBootAnimationInitFailureLeavesStateInactive) {
@@ -2212,28 +2243,43 @@ TEST_F(HwcDisplayTest,
       {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
                          DRM_MODE_TYPE_PREFERRED, "1080p60")},
       /*is_external=*/false);
-  HwcDisplay* display = CreatePrimaryDisplay();
-  display->SetPipeline(pipeline);
-  ASSERT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kActive);
+  ASSERT_TRUE(hwc.BindDisplay(pipeline));
+  hwc.FinalizeDisplayBinding();
+  {
+    auto display_res = hwc.GetConstDisplay(kPrimaryDisplay);
+    if (!display_res.has_value()) {
+      FAIL() << "Primary display not bound";
+    }
+    ASSERT_EQ(display_res->Get().GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kActive);
+  }
 
   // Stop early boot animation (state becomes kCleanup, completed=1), then
   // re-initialize the same HwcDisplay instance.
   hwc.StopEarlyBootAnimation();
-  ASSERT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kCleanup);
   ASSERT_TRUE(Properties::EarlyBootAnimationCompleted());
 
-  display->SetPipeline(pipeline);
-  EXPECT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+  {
+    auto display_res = hwc.GetMutableDisplay(kPrimaryDisplay);
+    if (!display_res.has_value()) {
+      FAIL() << "Primary display not bound";
+    }
+    auto& display = display_res->Get();
+    ASSERT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kCleanup);
 
-  // Re-initializing from kActive to headless (nullptr) also resets to
-  // kInactive.
-  display->SetBootAnimationState(HwcDisplay::BootAnimationState::kActive);
-  display->SetPipeline(nullptr);
-  EXPECT_EQ(display->GetBootAnimationState(),
-            HwcDisplay::BootAnimationState::kInactive);
+    display.SetPipeline(pipeline);
+    EXPECT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+
+    // Re-initializing from kActive to headless (nullptr) also resets to
+    // kInactive.
+    display.SetBootAnimationState(HwcDisplay::BootAnimationState::kActive);
+    display.SetPipeline(nullptr);
+    EXPECT_EQ(display.GetBootAnimationState(),
+              HwcDisplay::BootAnimationState::kInactive);
+  }
+  hwc.DeinitDisplays();
 }
 
 TEST_F(HwcDisplayTest,

@@ -43,7 +43,7 @@
 namespace android::drm_hwcomposer {
 
 class HwcDisplay;
-class ResourceManager;
+class DrmHwc;
 
 class EarlyBootAnimation {
   friend class EarlyBootAnimationTest;
@@ -53,7 +53,7 @@ class EarlyBootAnimation {
       kEarlyAnimLayerId = std::numeric_limits<ILayerId>::max();
 
   [[nodiscard]] static std::unique_ptr<EarlyBootAnimation> CreateInstance(
-      HwcDisplay* display, ResourceManager* res_man = nullptr);
+      HwcDisplay* display, DrmHwc* hwc = nullptr);
   ~EarlyBootAnimation();
 
   EarlyBootAnimation(const EarlyBootAnimation&) = delete;
@@ -66,8 +66,7 @@ class EarlyBootAnimation {
   void WaitForCompletion();
 
  private:
-  explicit EarlyBootAnimation(HwcDisplay* display,
-                              ResourceManager* res_man = nullptr);
+  explicit EarlyBootAnimation(HwcDisplay* display, DrmHwc* hwc = nullptr);
   [[nodiscard]] bool Init();
   enum class AnimationState {
     // Animation is completely inactive or terminated. The worker thread has
@@ -152,7 +151,8 @@ class EarlyBootAnimation {
   // is currently scanning out on |display_|, its handle/BufferInfo cleanup is
   // handed to |display_| so it stays alive until SurfaceFlinger's replacement
   // frame retires.
-  void FreeBuffers(bool defer_front_buffer = false);
+  void FreeBuffers(bool defer_front_buffer = false,
+                   bool display_accessible = true);
 
   // Reads and validates the 32-byte header into header_, determines compressed_
   // mode from magic, and initializes frame_data_offset_ to point past the
@@ -189,9 +189,10 @@ class EarlyBootAnimation {
   // destroyed prior to display deinit.
   HwcDisplay* const display_;
 
-  // Non-owning pointer to ResourceManager for synchronizing HwcDisplay
-  // operations via GetMainLock(). May be null in standalone unit tests.
-  ResourceManager* const res_man_;
+  // Non-owning pointer to DrmHwc for synchronizing HwcDisplay operations via
+  // GetMainLock() followed by GetMutableDisplay(). May be null in standalone
+  // unit tests.
+  DrmHwc* const hwc_;
 
   std::thread thread_;
   std::atomic<AnimationState> state_{AnimationState::kStopped};

@@ -16,6 +16,7 @@
 
 #include "early_animation/EarlyBootAnimation.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -33,6 +35,7 @@
 #include <android-base/file.h>
 #include <android-base/unique_fd.h>
 #include <drm_fourcc.h>
+#include <drm_mode.h>
 #include <fcntl.h>  // IWYU pragma: keep
 #if HAS_LZ4
 #include <lz4.h>
@@ -98,6 +101,7 @@ class EarlyBootAnimationTest : public ::testing::Test {
 
   void TearDown() override {
     anim_.reset();
+    stub_hwc_.DeinitDisplays();
     test_display_.reset();
     fake_device_.reset();
   }
@@ -131,19 +135,36 @@ class EarlyBootAnimationTest : public ::testing::Test {
     return test_display_.get();
   }
 
-  void RecreateAnim(HwcDisplay* display) {
-    anim_ = std::unique_ptr<EarlyBootAnimation>(
-        new EarlyBootAnimation(display, display != nullptr
-                                            ? &stub_hwc_.GetResMan()
-                                            : nullptr));
+  HwcDisplay* CreateBoundPrimaryDisplayWithModes(std::vector<DrmMode> modes) {
+    anim_.reset();
+    stub_hwc_.DeinitDisplays();
+    test_display_.reset();
+    fake_device_ = std::make_unique<FakeDrmDevice>(&stub_hwc_.GetResMan());
+    fake_device_->GetFakeAtomicCommitSink()->SetDriveStateManager(true);
+    fake_device_->AddPipelineResourcesWithModes(std::move(modes),
+                                                /*is_external=*/false);
+    auto pipeline = fake_device_->GetBackend().CreatePipeline(
+        *fake_device_->GetConnectors().back());
+    if (pipeline == nullptr || !stub_hwc_.BindDisplay(std::move(pipeline))) {
+      return nullptr;
+    }
+    stub_hwc_.FinalizeDisplayBinding();
+    auto display_res = stub_hwc_.GetMutableDisplay(kPrimaryDisplay);
+    return display_res ? &display_res->Get() : nullptr;
   }
 
-  bool CreateAnimInstance(HwcDisplay* display) {
-    anim_ = EarlyBootAnimation::CreateInstance(display,
-                                               display != nullptr
-                                                   ? &stub_hwc_.GetResMan()
-                                                   : nullptr);
+  void RecreateAnim(HwcDisplay* display, DrmHwc* hwc = nullptr) {
+    anim_ = std::unique_ptr<EarlyBootAnimation>(
+        new EarlyBootAnimation(display, hwc));
+  }
+
+  bool CreateAnimInstance(HwcDisplay* display, DrmHwc* hwc = nullptr) {
+    anim_ = EarlyBootAnimation::CreateInstance(display, hwc);
     return anim_ != nullptr;
+  }
+
+  DrmHwc& GetStubHwc() {
+    return stub_hwc_;
   }
 
   static android::base::unique_fd CreateSeekableFdWithData(const void* data,
@@ -1513,6 +1534,134 @@ TEST_F(EarlyBootAnimationTest,
   EXPECT_EQ(GetFrontBufferIdx(), 1U);
 
   TriggerFreeBuffers();
+}
+
+TEST_F(EarlyBootAnimationTest,
+       BindDisplayLockedStartPresentAndStopSynchronizesViaDrmHwc) {
+  AnimationHeader valid{};
+  std::memcpy(valid.magic.data(), "RAWF", 4);
+  valid.width = 4;
+  valid.height = 4;
+  valid.fps = 240;
+  valid.num_frames = 3;
+  valid.format = DRM_FORMAT_ARGB8888;
+  std::vector<uint8_t> pixels(static_cast<size_t>(valid.width) * valid.height *
+                                  4 * valid.num_frames,
+                              0x5AU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &valid, sizeof(valid)),
+            static_cast<ssize_t>(sizeof(valid)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  const ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  // Provide 60Hz preferred and 120Hz candidate so Start() exercises SetConfig()
+  // under the lock alongside PresentFrame() commits.
+  HwcDisplay* display = CreateBoundPrimaryDisplayWithModes(
+      {CreateFakeDrmMode(16, 16, 60, DRM_MODE_TYPE_PREFERRED, "16p60"),
+       CreateFakeDrmMode(16, 16, 120, 0, "16p120")});
+  ASSERT_NE(display, nullptr);
+
+  size_t hook_commits = 0;
+  std::atomic<size_t> commits_with_main_lock_held{0};
+  GetFakeAtomicCommitSink()->SetExecuteCommitHook(
+      [&](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+              commit_args) {
+        std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>> results;
+        results.reserve(commit_args.size());
+        for (const auto& [manager, _] : commit_args) {
+          results.emplace_back(manager, AtomicCommitResult{});
+        }
+        ++hook_commits;
+        bool main_lock_held = false;
+        std::thread probe([&]() {
+          const std::unique_lock<std::mutex>
+              lock(GetStubHwc().GetResMan().GetMainLock(), std::try_to_lock);
+          main_lock_held = !lock.owns_lock();
+        });
+        probe.join();
+        if (main_lock_held) {
+          ++commits_with_main_lock_held;
+        }
+        return CommitStatusOr<
+            std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+            results);
+      });
+
+  const ScopedTestProperty enable_prop("vendor.hwc.drm.bootanim.enable", "1");
+  ASSERT_TRUE(CreateAnimInstance(display, &GetStubHwc()));
+  ASSERT_TRUE(TriggerStart());
+
+  // Exercise concurrent GetMutableDisplay() mutations (the ComposerClient lock
+  // pattern) while playback locks GetMainLock() followed by displays_mutex_.
+  constexpr ILayerId kClientLayerId = 1;
+  std::thread binder_mutator([&]() {
+    for (int i = 0; i < 10; ++i) {
+      auto locked = GetStubHwc().GetMutableDisplay(kPrimaryDisplay);
+      if (locked) {
+        (void)locked->Get().CreateLayer(kClientLayerId);
+        (void)locked->Get().DestroyLayer(kClientLayerId);
+      }
+    }
+  });
+  WaitForCompletion();
+  binder_mutator.join();
+  TriggerStop();
+  GetFakeAtomicCommitSink()->SetExecuteCommitHook(nullptr);
+
+  // Expect 1 SetConfig commit in Start() + 3 frame commits in PresentFrame().
+  EXPECT_EQ(hook_commits, 4U);
+  EXPECT_EQ(commits_with_main_lock_held.load(), 4U);
+  EXPECT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kCleanup);
+  EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
+}
+
+TEST_F(EarlyBootAnimationTest, StartFailsWhenNonNullHwcLacksBoundDisplay) {
+  AnimationHeader valid{};
+  std::memcpy(valid.magic.data(), "RAWF", 4);
+  valid.width = 4;
+  valid.height = 4;
+  valid.fps = 60;
+  valid.num_frames = 1;
+  valid.format = DRM_FORMAT_ARGB8888;
+  std::vector<uint8_t> pixels(static_cast<size_t>(valid.width) * valid.height *
+                                  4,
+                              0x7FU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &valid, sizeof(valid)),
+            static_cast<ssize_t>(sizeof(valid)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+
+  HwcDisplay* standalone_display = nullptr;
+  {
+    const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                             "0");
+    const ScopedTestProperty exit_prop("service.bootanim.exit", "1");
+    standalone_display = CreatePrimaryDisplayWithPipeline(16, 16, 60);
+  }
+  ASSERT_NE(standalone_display, nullptr);
+  standalone_display->SetBootAnimationState(
+      HwcDisplay::BootAnimationState::kActive);
+
+  ASSERT_TRUE(CreateAnimInstance(standalone_display, &GetStubHwc()));
+  EXPECT_FALSE(TriggerStart());
+  // Start() must not mutate an unregistered display when lookup via DrmHwc
+  // fails, while still marking early boot animation completed.
+  EXPECT_EQ(standalone_display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kActive);
+  EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
 }
 // NOLINTEND(readability-magic-numbers)
 
