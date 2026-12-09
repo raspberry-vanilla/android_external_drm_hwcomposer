@@ -371,6 +371,10 @@ auto Properties::EarlyBootAnimationBrightnessNits() -> int {
                             kDefaultEarlyBootBrightnessNits);
 }
 
+auto Properties::EarlyBootUseGralloc() -> bool {
+  return (property_get_bool("vendor.hwc.drm.early_boot_use_gralloc", 0) != 0);
+}
+
 auto Properties::EarlyBootAnimationHoldMs() -> int {
   constexpr int kDefaultEarlyBootHoldMs = 1000;
   return property_get_int32("vendor.hwc.drm.early_boot_hold_ms",

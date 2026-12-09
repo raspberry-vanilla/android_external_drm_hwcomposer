@@ -16,12 +16,15 @@
 
 #include "early_animation/EarlyBootAnimation.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -32,16 +35,21 @@
 #include <android-base/file.h>
 #include <android-base/unique_fd.h>
 #include <drm_fourcc.h>
+#include <drm_mode.h>
 #include <fcntl.h>  // IWYU pragma: keep
 #if HAS_LZ4
 #include <lz4.h>
 #endif
+#include <sys/eventfd.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <xf86drmMode.h>
 
+#include "bufferinfo/BufferInfo.h"
 #include "compositor/DisplayInfo.h"
 #include "compositor/LayerData.h"
+#include "drm/AtomicStateManager.h"
+#include "drm/CommitStatus.h"
 #include "drm/DrmHwc.h"
 #include "drm/DrmMode.h"
 #include "drm/DrmTestUtils.h"
@@ -49,6 +57,7 @@
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
 #include "utils/TestUtils.h"
+#include "utils/fd.h"
 #include "utils/properties.h"
 
 namespace android::drm_hwcomposer {
@@ -92,6 +101,7 @@ class EarlyBootAnimationTest : public ::testing::Test {
 
   void TearDown() override {
     anim_.reset();
+    stub_hwc_.DeinitDisplays();
     test_display_.reset();
     fake_device_.reset();
   }
@@ -125,14 +135,36 @@ class EarlyBootAnimationTest : public ::testing::Test {
     return test_display_.get();
   }
 
-  void RecreateAnim(HwcDisplay* display) {
-    anim_ = std::unique_ptr<EarlyBootAnimation>(
-        new EarlyBootAnimation(display));
+  HwcDisplay* CreateBoundPrimaryDisplayWithModes(std::vector<DrmMode> modes) {
+    anim_.reset();
+    stub_hwc_.DeinitDisplays();
+    test_display_.reset();
+    fake_device_ = std::make_unique<FakeDrmDevice>(&stub_hwc_.GetResMan());
+    fake_device_->GetFakeAtomicCommitSink()->SetDriveStateManager(true);
+    fake_device_->AddPipelineResourcesWithModes(std::move(modes),
+                                                /*is_external=*/false);
+    auto pipeline = fake_device_->GetBackend().CreatePipeline(
+        *fake_device_->GetConnectors().back());
+    if (pipeline == nullptr || !stub_hwc_.BindDisplay(std::move(pipeline))) {
+      return nullptr;
+    }
+    stub_hwc_.FinalizeDisplayBinding();
+    auto display_res = stub_hwc_.GetMutableDisplay(kPrimaryDisplay);
+    return display_res ? &display_res->Get() : nullptr;
   }
 
-  bool CreateAnimInstance(HwcDisplay* display) {
-    anim_ = EarlyBootAnimation::CreateInstance(display);
+  void RecreateAnim(HwcDisplay* display, DrmHwc* hwc = nullptr) {
+    anim_ = std::unique_ptr<EarlyBootAnimation>(
+        new EarlyBootAnimation(display, hwc));
+  }
+
+  bool CreateAnimInstance(HwcDisplay* display, DrmHwc* hwc = nullptr) {
+    anim_ = EarlyBootAnimation::CreateInstance(display, hwc);
     return anim_ != nullptr;
+  }
+
+  DrmHwc& GetStubHwc() {
+    return stub_hwc_;
   }
 
   static android::base::unique_fd CreateSeekableFdWithData(const void* data,
@@ -204,12 +236,89 @@ class EarlyBootAnimationTest : public ::testing::Test {
     anim_->buffers_[idx].prime_fd = prime_fd;
   }
 
+  bool WriteFrameToDmaBuf(const std::vector<uint8_t>& frame_buf, int back_idx,
+                          uint32_t bytes_per_pixel,
+                          bool wait_for_recycle = false) {
+    return anim_->WriteFrameToDmaBuf(frame_buf, back_idx, bytes_per_pixel,
+                                     wait_for_recycle);
+  }
+
+  const SharedFd& GetBufferReleaseFence(size_t idx) const {
+    return anim_->buffers_.at(idx).release_fence;
+  }
+
+  std::optional<size_t> GetFrontBufferIdx() const {
+    return anim_->front_buffer_idx_;
+  }
+
+  void SetOffsets(uint32_t offset_x, uint32_t offset_y) {
+    anim_->offset_x_ = offset_x;
+    anim_->offset_y_ = offset_y;
+  }
+
+  void SetAnimLayerCreated(bool created) {
+    anim_->anim_layer_created_ = created;
+  }
+
+  template <typename T>
+  static std::vector<uint8_t> PixelBytes(T value) {
+    std::vector<uint8_t> bytes(sizeof(T));
+    std::memcpy(bytes.data(), &value, sizeof(T));
+    return bytes;
+  }
+
+  void SetDumbBufferFillByte(uint8_t fill_byte) {
+    if (fake_device_ != nullptr) {
+      fake_device_->SetDumbBufferFillByte(fill_byte);
+    }
+  }
+
+  uint32_t GetBufferPitch(size_t idx) const {
+    return anim_->buffers_.at(idx).pitch;
+  }
+
+  void SetBufferPitch(size_t idx, uint32_t pitch) {
+    anim_->buffers_.at(idx).pitch = pitch;
+  }
+
+  void TriggerFillOpaqueBlackMargins(void* dst, size_t buffer_size, size_t idx,
+                                     uint32_t display_width,
+                                     uint32_t display_height,
+                                     uint32_t drm_format) const {
+    anim_->FillOpaqueBlackMargins(dst, buffer_size, idx, display_width,
+                                  display_height, drm_format);
+  }
+
+  std::vector<uint8_t> ReadBufferBytes(size_t idx) const {
+    const void* addr = anim_->buffers_.at(idx).mmap_addr;
+    const size_t size = anim_->buffers_.at(idx).mmap_size;
+    if (addr == nullptr || size == 0) {
+      return {};
+    }
+    std::vector<uint8_t> out(size);
+    std::memcpy(out.data(), addr, size);
+    return out;
+  }
+
+  bool TriggerValidateAndPresentFrame(int back_idx,
+                                      uint32_t frame_count) const {
+    return anim_->ValidateAndPresentFrame(back_idx, frame_count);
+  }
+
+  static constexpr ILayerId GetEarlyAnimLayerId() {
+    return EarlyBootAnimation::kEarlyAnimLayerId;
+  }
+
   void SetStateRunning() {
     anim_->state_ = EarlyBootAnimation::AnimationState::kRunning;
   }
 
   void HandleFrameHold() {
     anim_->HandleFrameHold();
+  }
+
+  bool TriggerStart() {
+    return anim_->Start();
   }
 
   void TriggerStop() {
@@ -266,6 +375,10 @@ class EarlyBootAnimationTest : public ::testing::Test {
 
   const HwcLayer* GetBufferLayer(size_t idx) const {
     return anim_->buffers_.at(idx).hwc_layer.get();
+  }
+
+  FakeAtomicCommitSink* GetFakeAtomicCommitSink() const {
+    return fake_device_->GetFakeAtomicCommitSink();
   }
 
  private:
@@ -793,11 +906,761 @@ TEST_F(EarlyBootAnimationTest, StartWithHeadlessDisplayFailsAndMarksCompleted) {
   display->SetPipeline(nullptr);
   ASSERT_TRUE(display->IsInHeadlessMode());
 
-  auto anim = EarlyBootAnimation::CreateInstance(display);
-  ASSERT_NE(anim, nullptr);
-  EXPECT_FALSE(anim->Start());
+  ASSERT_TRUE(CreateAnimInstance(display));
+  EXPECT_FALSE(TriggerStart());
   EXPECT_EQ(display->GetBootAnimationState(),
             HwcDisplay::BootAnimationState::kInactive);
+  EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
+}
+
+TEST_F(EarlyBootAnimationTest,
+       CenteredWritePreservesPreFilledOpaqueBlackMargins) {
+  AnimationHeader h{};
+  std::memcpy(h.magic.data(), "RAWF", 4);
+  h.width = 4;
+  h.height = 4;
+  h.fps = 60;
+  h.num_frames = 1;
+  h.format = DRM_FORMAT_ARGB8888;
+  SetHeader(h);
+  SetOffsets(2, 2);
+
+  constexpr uint32_t kBpp = 4;
+  constexpr uint32_t kDisplayW = 8;
+  constexpr uint32_t kDisplayH = 8;
+  constexpr uint32_t kOpaqueBlack = 0xFF000000U;
+  constexpr uint32_t kAnimPixel = 0xFF112233U;
+
+  std::vector<uint32_t> mock_framebuffer(static_cast<size_t>(kDisplayW) *
+                                             kDisplayH,
+                                         kOpaqueBlack);
+  android::base::unique_fd dummy_prime_fd(
+      // NOLINTNEXTLINE(misc-include-cleaner)
+      open("/dev/null", O_RDWR | O_CLOEXEC));
+  ASSERT_TRUE(dummy_prime_fd.ok());
+  SetMockBuffer(0, mock_framebuffer.data(),
+                mock_framebuffer.size() * sizeof(uint32_t), kDisplayW * kBpp,
+                dummy_prime_fd.get());
+
+  std::vector<uint8_t> frame_buf(static_cast<size_t>(h.width) * h.height *
+                                 kBpp);
+  for (size_t i = 0; i < static_cast<size_t>(h.width) * h.height; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    std::memcpy(frame_buf.data() + (i * sizeof(uint32_t)), &kAnimPixel,
+                sizeof(uint32_t));
+  }
+
+  ASSERT_TRUE(WriteFrameToDmaBuf(frame_buf, 0, kBpp));
+
+  for (uint32_t y = 0; y < kDisplayH; ++y) {
+    for (uint32_t x = 0; x < kDisplayW; ++x) {
+      const bool in_center = (x >= 2 && x < 6 && y >= 2 && y < 6);
+      EXPECT_EQ(mock_framebuffer[(y * kDisplayW) + x],
+                in_center ? kAnimPixel : kOpaqueBlack);
+    }
+  }
+}
+
+TEST_F(EarlyBootAnimationTest, FreeBuffersOnlyDestroysOwnedEarlyAnimLayer) {
+  HwcDisplay* display = CreatePrimaryDisplay();
+  RecreateAnim(display);
+
+  constexpr ILayerId kFirstClientLayerId = 1;
+  EXPECT_EQ(GetEarlyAnimLayerId(), std::numeric_limits<ILayerId>::max());
+  EXPECT_NE(GetEarlyAnimLayerId(), kFirstClientLayerId);
+
+  ASSERT_TRUE(display->CreateLayer(kFirstClientLayerId));
+  ASSERT_TRUE(display->CreateLayer(GetEarlyAnimLayerId()));
+
+  // When EarlyBootAnimation did not create kEarlyAnimLayerId itself,
+  // FreeBuffers() must leave existing layers untouched.
+  SetAnimLayerCreated(false);
+  TriggerFreeBuffers();
+  EXPECT_NE(display->get_layer(kFirstClientLayerId), nullptr);
+  EXPECT_NE(display->get_layer(GetEarlyAnimLayerId()), nullptr);
+
+  // When EarlyBootAnimation created kEarlyAnimLayerId, FreeBuffers() destroys
+  // only kEarlyAnimLayerId and preserves client layers.
+  SetAnimLayerCreated(true);
+  TriggerFreeBuffers();
+  EXPECT_NE(display->get_layer(kFirstClientLayerId), nullptr);
+  EXPECT_EQ(display->get_layer(GetEarlyAnimLayerId()), nullptr);
+}
+
+TEST_F(EarlyBootAnimationTest,
+       AllocateBuffersSetsFullRangeAndDeviceComposition) {
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(16, 16, 60);
+  ASSERT_NE(display, nullptr);
+  ASSERT_NE(display->GetCurrentConfig(), nullptr);
+  RecreateAnim(display);
+
+  AnimationHeader header{};
+  std::memcpy(header.magic.data(), "RAWF", 4);
+  header.width = 8;
+  header.height = 8;
+  header.fps = 60;
+  header.num_frames = 1;
+  header.format = DRM_FORMAT_ARGB8888;
+  SetHeader(header);
+
+  ASSERT_TRUE(
+      TriggerAllocateBuffers(DRM_FORMAT_ARGB8888, display->GetCurrentConfig()));
+  for (size_t i = 0; i < 2; ++i) {
+    const HwcLayer* layer = GetBufferLayer(i);
+    ASSERT_NE(layer, nullptr);
+    const auto& layer_data = layer->GetLayerData();
+    if (!layer_data.bi.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(layer_data.bi->sample_range, BufferSampleRange::kFullRange);
+    EXPECT_EQ(layer_data.bi->blend_mode, BufferBlendMode::kNone);
+    EXPECT_EQ(layer->GetSfType(), CompositionType::kDevice);
+  }
+  TriggerFreeBuffers();
+}
+
+TEST_F(
+    EarlyBootAnimationTest,
+    ValidateAndPresentFramePreservesFullRangeDataspaceWithoutTouchingClientLayer) {
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(16, 16, 60);
+  ASSERT_NE(display, nullptr);
+  ASSERT_NE(display->GetCurrentConfig(), nullptr);
+  RecreateAnim(display);
+
+  AnimationHeader header{};
+  std::memcpy(header.magic.data(), "RAWF", 4);
+  header.width = 8;
+  header.height = 8;
+  header.fps = 60;
+  header.num_frames = 2;
+  header.format = DRM_FORMAT_ARGB8888;
+  SetHeader(header);
+
+  ASSERT_TRUE(
+      TriggerAllocateBuffers(DRM_FORMAT_ARGB8888, display->GetCurrentConfig()));
+
+  // Simulate the kEarlyAnimLayerId layer created for staged composition (SDM /
+  // Gralloc path) while leaving display->GetClientLayer() unpopulated.
+  ASSERT_TRUE(display->CreateLayer(GetEarlyAnimLayerId()));
+  SetAnimLayerCreated(true);
+  HwcLayer* anim_layer = display->get_layer(GetEarlyAnimLayerId());
+  ASSERT_NE(anim_layer, nullptr);
+  anim_layer->SetLayerProperties({
+      .blend_mode = BufferBlendMode::kNone,
+      .sample_range = BufferSampleRange::kFullRange,
+      .colorspace = HwcColorspace::kBt709,
+      .transfer_func = TransferFunction::kSrgb,
+      .composition_type = CompositionType::kDevice,
+      .display_frame = DstRectInfo{.i_rect = IRect{.left = 0,
+                                                   .top = 0,
+                                                   .right = 16,
+                                                   .bottom = 16}},
+      .alpha = 1.0F,
+      .source_crop = SrcRectInfo{.f_rect = FRect{.left = 0.0F,
+                                                 .top = 0.0F,
+                                                 .right = 16.0F,
+                                                 .bottom = 16.0F}},
+      .z_order = 0,
+  });
+
+  EXPECT_FALSE(display->GetClientLayer().GetLayerData().bi.has_value());
+
+  ASSERT_TRUE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/0, /*frame_count=*/0));
+  const auto& first_layer_data = anim_layer->GetLayerData();
+  if (!first_layer_data.bi.has_value()) {
+    FAIL();
+  }
+  EXPECT_EQ(first_layer_data.bi->sample_range, BufferSampleRange::kFullRange);
+  EXPECT_EQ(first_layer_data.colorspace, HwcColorspace::kBt709);
+  EXPECT_EQ(first_layer_data.transfer_func, TransferFunction::kSrgb);
+  EXPECT_FALSE(display->GetClientLayer().GetLayerData().bi.has_value());
+
+  ASSERT_TRUE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/1, /*frame_count=*/1));
+  const auto& second_layer_data = anim_layer->GetLayerData();
+  if (!second_layer_data.bi.has_value()) {
+    FAIL();
+  }
+  EXPECT_EQ(second_layer_data.bi->sample_range, BufferSampleRange::kFullRange);
+  EXPECT_FALSE(display->GetClientLayer().GetLayerData().bi.has_value());
+
+  TriggerFreeBuffers();
+}
+
+TEST_F(EarlyBootAnimationTest,
+       AllocateBuffersPreFillsOpaqueBlackAcrossFormats) {
+  constexpr uint16_t kDisplayW = 8;
+  constexpr uint16_t kDisplayH = 8;
+  constexpr uint32_t kAnimW = 4;
+  constexpr uint32_t kAnimH = 4;
+
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(kDisplayW, kDisplayH,
+                                                         60);
+  ASSERT_NE(display, nullptr);
+  ASSERT_NE(display->GetCurrentConfig(), nullptr);
+  // Seed backing dumb buffers with non-zero bytes before AllocateBuffers() so
+  // zero-encoded opaque black formats (RGB565, RGB888) also fail if
+  // FillOpaqueBlack() is skipped, while alpha formats fail if FillOpaqueBlack()
+  // regresses to memset(..., 0, ...).
+  SetDumbBufferFillByte(0x5AU);
+  RecreateAnim(display);
+
+  struct FormatTestCase {
+    const char* name;
+    uint32_t drm_format;
+    uint32_t bytes_per_pixel;
+    std::vector<uint8_t> expected_black;
+    std::vector<uint8_t> anim_pixel;
+  };
+
+  const std::vector<FormatTestCase> test_cases = {
+      {
+          .name = "ARGB8888",
+          .drm_format = DRM_FORMAT_ARGB8888,
+          .bytes_per_pixel = 4,
+          .expected_black = PixelBytes<uint32_t>(0xFF000000U),
+          .anim_pixel = PixelBytes<uint32_t>(0xFF112233U),
+      },
+      {
+          .name = "RGBA8888",
+          .drm_format = DRM_FORMAT_RGBA8888,
+          .bytes_per_pixel = 4,
+          .expected_black = PixelBytes<uint32_t>(0x000000FFU),
+          .anim_pixel = PixelBytes<uint32_t>(0x112233FFU),
+      },
+      {
+          .name = "ARGB2101010",
+          .drm_format = DRM_FORMAT_ARGB2101010,
+          .bytes_per_pixel = 4,
+          .expected_black = PixelBytes<uint32_t>(0xC0000000U),
+          .anim_pixel = PixelBytes<uint32_t>(0xC0123456U),
+      },
+      {
+          .name = "RGBA1010102",
+          .drm_format = DRM_FORMAT_RGBA1010102,
+          .bytes_per_pixel = 4,
+          .expected_black = PixelBytes<uint32_t>(0x00000003U),
+          .anim_pixel = PixelBytes<uint32_t>(0x12345603U),
+      },
+      {
+          .name = "ABGR16161616F",
+          .drm_format = DRM_FORMAT_ABGR16161616F,
+          .bytes_per_pixel = 8,
+          .expected_black = PixelBytes<uint64_t>(0x3C00000000000000ULL),
+          .anim_pixel = PixelBytes<uint64_t>(0x3C00380034003000ULL),
+      },
+      {
+          .name = "RGB565",
+          .drm_format = DRM_FORMAT_RGB565,
+          .bytes_per_pixel = 2,
+          .expected_black = PixelBytes<uint16_t>(0x0000U),
+          .anim_pixel = PixelBytes<uint16_t>(0xF81FU),
+      },
+      {
+          .name = "RGB888",
+          .drm_format = DRM_FORMAT_RGB888,
+          .bytes_per_pixel = 3,
+          .expected_black = {0x00U, 0x00U, 0x00U},
+          .anim_pixel = {0x11U, 0x22U, 0x33U},
+      },
+  };
+
+  for (const auto& tc : test_cases) {
+    AnimationHeader header{};
+    std::memcpy(header.magic.data(), "RAWF", 4);
+    header.width = kAnimW;
+    header.height = kAnimH;
+    header.fps = 60;
+    header.num_frames = 1;
+    header.format = tc.drm_format;
+    SetHeader(header);
+
+    ASSERT_TRUE(
+        TriggerAllocateBuffers(tc.drm_format, display->GetCurrentConfig()))
+        << tc.name;
+
+    const uint32_t expected_pitch = kDisplayW * tc.bytes_per_pixel;
+    const size_t expected_size = static_cast<size_t>(expected_pitch) *
+                                 kDisplayH;
+
+    const std::vector<uint8_t> untouched_center(tc.bytes_per_pixel, 0x5AU);
+    for (size_t buf_idx = 0; buf_idx < 2; ++buf_idx) {
+      ASSERT_EQ(GetBufferPitch(buf_idx), expected_pitch) << tc.name;
+      const std::vector<uint8_t> bytes = ReadBufferBytes(buf_idx);
+      ASSERT_EQ(bytes.size(), expected_size) << tc.name;
+      for (uint32_t y = 0; y < kDisplayH; ++y) {
+        for (uint32_t x = 0; x < kDisplayW; ++x) {
+          const bool in_center = (x >= 2 && x < 6 && y >= 2 && y < 6);
+          const size_t pixel_offset = (static_cast<size_t>(y) *
+                                       expected_pitch) +
+                                      (static_cast<size_t>(x) *
+                                       tc.bytes_per_pixel);
+          std::vector<uint8_t> actual_pixel(tc.bytes_per_pixel);
+          for (size_t b = 0; b < tc.bytes_per_pixel; ++b) {
+            actual_pixel[b] = bytes[pixel_offset + b];
+          }
+          // Pre-fill must initialize margins while leaving the center region
+          // untouched until WriteFrameToDmaBuf() writes Frame 0/1.
+          EXPECT_EQ(actual_pixel,
+                    in_center ? untouched_center : tc.expected_black)
+              << tc.name << " buffer=" << buf_idx << " at (" << x << ", " << y
+              << ")";
+        }
+      }
+    }
+
+    const size_t frame_pixels = static_cast<size_t>(kAnimW) * kAnimH;
+    std::vector<uint8_t> frame_buf(frame_pixels * tc.bytes_per_pixel);
+    for (size_t p = 0; p < frame_pixels; ++p) {
+      for (size_t b = 0; b < tc.bytes_per_pixel; ++b) {
+        frame_buf[(p * tc.bytes_per_pixel) + b] = tc.anim_pixel[b];
+      }
+    }
+
+    ASSERT_TRUE(
+        WriteFrameToDmaBuf(frame_buf, /*back_idx=*/0, tc.bytes_per_pixel))
+        << tc.name;
+
+    const std::vector<uint8_t> presented_bytes = ReadBufferBytes(/*idx=*/0);
+    ASSERT_EQ(presented_bytes.size(), expected_size) << tc.name;
+    for (uint32_t y = 0; y < kDisplayH; ++y) {
+      for (uint32_t x = 0; x < kDisplayW; ++x) {
+        const bool in_center = (x >= 2 && x < 6 && y >= 2 && y < 6);
+        const size_t pixel_offset = (static_cast<size_t>(y) * expected_pitch) +
+                                    (static_cast<size_t>(x) *
+                                     tc.bytes_per_pixel);
+        std::vector<uint8_t> actual_pixel(tc.bytes_per_pixel);
+        for (size_t b = 0; b < tc.bytes_per_pixel; ++b) {
+          actual_pixel[b] = presented_bytes[pixel_offset + b];
+        }
+        EXPECT_EQ(actual_pixel, in_center ? tc.anim_pixel : tc.expected_black)
+            << tc.name << " after WriteFrameToDmaBuf at (" << x << ", " << y
+            << ")";
+      }
+    }
+
+    TriggerFreeBuffers();
+  }
+}
+
+TEST_F(EarlyBootAnimationTest,
+       ValidateAndPresentFrameTracksAndWaitsReleaseFencesAcrossSwap) {
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(16, 16, 60);
+  ASSERT_NE(display, nullptr);
+  ASSERT_NE(display->GetCurrentConfig(), nullptr);
+  RecreateAnim(display);
+
+  AnimationHeader header{};
+  std::memcpy(header.magic.data(), "RAWF", 4);
+  header.width = 8;
+  header.height = 8;
+  header.fps = 60;
+  header.num_frames = 3;
+  header.format = DRM_FORMAT_ARGB8888;
+  SetHeader(header);
+
+  ASSERT_TRUE(
+      TriggerAllocateBuffers(DRM_FORMAT_ARGB8888, display->GetCurrentConfig()));
+
+  ASSERT_TRUE(display->CreateLayer(GetEarlyAnimLayerId()));
+  SetAnimLayerCreated(true);
+  HwcLayer* anim_layer = display->get_layer(GetEarlyAnimLayerId());
+  ASSERT_NE(anim_layer, nullptr);
+  anim_layer->SetLayerProperties({
+      .blend_mode = BufferBlendMode::kNone,
+      .sample_range = BufferSampleRange::kFullRange,
+      .colorspace = HwcColorspace::kBt709,
+      .transfer_func = TransferFunction::kSrgb,
+      .composition_type = CompositionType::kDevice,
+      .display_frame = DstRectInfo{.i_rect = IRect{.left = 0,
+                                                   .top = 0,
+                                                   .right = 16,
+                                                   .bottom = 16}},
+      .alpha = 1.0F,
+      .source_crop = SrcRectInfo{.f_rect = FRect{.left = 0.0F,
+                                                 .top = 0.0F,
+                                                 .right = 16.0F,
+                                                 .bottom = 16.0F}},
+      .z_order = 0,
+  });
+
+  std::vector<SharedFd> emitted_fences;
+  GetFakeAtomicCommitSink()->SetExecuteCommitHook(
+      [&](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+              commit_args) {
+        std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>> results;
+        for (const auto& [manager, _] : commit_args) {
+          SharedFd fence = MakeSharedFd(eventfd(1, 0));
+          emitted_fences.push_back(fence);
+          results.emplace_back(manager,
+                               AtomicCommitResult{.present_fence = fence});
+        }
+        return CommitStatusOr<
+            std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+            results);
+      });
+
+  // Frame 0 on buffer 0: no prior front buffer exists, so neither buffer
+  // captures Frame 0's fence as a release fence.
+  ASSERT_TRUE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/0, /*frame_count=*/0));
+  ASSERT_EQ(emitted_fences.size(), 1U);
+  EXPECT_EQ(GetFrontBufferIdx(), 0U);
+  EXPECT_EQ(GetBufferReleaseFence(0), nullptr);
+  EXPECT_EQ(GetBufferReleaseFence(1), nullptr);
+
+  // Frame 1 on buffer 1: retires buffer 0, so buffer 0 receives Frame 1's
+  // release fence while buffer 1 becomes the front buffer.
+  ASSERT_TRUE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/1, /*frame_count=*/1));
+  ASSERT_EQ(emitted_fences.size(), 2U);
+  EXPECT_EQ(GetFrontBufferIdx(), 1U);
+  EXPECT_EQ(GetBufferReleaseFence(0), emitted_fences[1]);
+  EXPECT_EQ(GetBufferReleaseFence(1), nullptr);
+
+  // Recycling buffer 0 with wait_for_recycle=true must wait on and consume
+  // buffer 0's release fence.
+  const std::vector<uint8_t> frame_buf(static_cast<size_t>(8) * 8 * 4, 0x3C);
+  ASSERT_TRUE(WriteFrameToDmaBuf(frame_buf, /*back_idx=*/0,
+                                 /*bytes_per_pixel=*/4,
+                                 /*wait_for_recycle=*/true));
+  EXPECT_EQ(GetBufferReleaseFence(0), nullptr);
+
+  // Frame 2 on buffer 0: retires buffer 1 and FreeBuffers() clears state.
+  ASSERT_TRUE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/0, /*frame_count=*/2));
+  ASSERT_EQ(emitted_fences.size(), 3U);
+  EXPECT_EQ(GetFrontBufferIdx(), 0U);
+  EXPECT_EQ(GetBufferReleaseFence(1), emitted_fences[2]);
+
+  GetFakeAtomicCommitSink()->SetExecuteCommitHook(nullptr);
+  TriggerFreeBuffers();
+  EXPECT_EQ(GetFrontBufferIdx(), std::nullopt);
+  EXPECT_EQ(GetBufferReleaseFence(0), nullptr);
+  EXPECT_EQ(GetBufferReleaseFence(1), nullptr);
+}
+
+TEST_F(EarlyBootAnimationTest,
+       AllocateBuffersSkipsPreFillWhenAnimationMatchesDisplay) {
+  constexpr uint16_t kDisplayW = 8;
+  constexpr uint16_t kDisplayH = 8;
+  constexpr uint32_t kBpp = 4;
+
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(kDisplayW, kDisplayH,
+                                                         60);
+  ASSERT_NE(display, nullptr);
+  ASSERT_NE(display->GetCurrentConfig(), nullptr);
+  SetDumbBufferFillByte(0x5AU);
+  RecreateAnim(display);
+
+  AnimationHeader header{};
+  std::memcpy(header.magic.data(), "RAWF", 4);
+  header.width = kDisplayW;
+  header.height = kDisplayH;
+  header.fps = 60;
+  header.num_frames = 1;
+  header.format = DRM_FORMAT_ARGB8888;
+  SetHeader(header);
+
+  ASSERT_TRUE(
+      TriggerAllocateBuffers(DRM_FORMAT_ARGB8888, display->GetCurrentConfig()));
+
+  const size_t expected_size = static_cast<size_t>(kDisplayW) * kDisplayH *
+                               kBpp;
+  const std::vector<uint8_t> expected_untouched(expected_size, 0x5AU);
+  for (size_t buf_idx = 0; buf_idx < 2; ++buf_idx) {
+    EXPECT_EQ(ReadBufferBytes(buf_idx), expected_untouched)
+        << "buffer=" << buf_idx;
+  }
+
+  const std::vector<uint8_t> anim_pixel = PixelBytes<uint32_t>(0xFF112233U);
+  std::vector<uint8_t> frame_buf(expected_size);
+  for (size_t i = 0; i < static_cast<size_t>(kDisplayW) * kDisplayH; ++i) {
+    for (size_t b = 0; b < kBpp; ++b) {
+      frame_buf[(i * kBpp) + b] = anim_pixel[b];
+    }
+  }
+  ASSERT_TRUE(WriteFrameToDmaBuf(frame_buf, /*back_idx=*/0, kBpp));
+  EXPECT_EQ(ReadBufferBytes(/*idx=*/0), frame_buf);
+
+  TriggerFreeBuffers();
+}
+
+TEST_F(EarlyBootAnimationTest,
+       FillOpaqueBlackMarginsRespectsPaddedPitchAndAsymmetricMargins) {
+  // 7x7 display with 4x4 centered animation yields asymmetric margins:
+  // offset_x=1 (left=1, right=2) and offset_y=1 (top=1, bottom=2).
+  constexpr uint32_t kDisplayW = 7;
+  constexpr uint32_t kDisplayH = 7;
+  constexpr uint32_t kAnimW = 4;
+  constexpr uint32_t kAnimH = 4;
+  constexpr uint32_t kOffX = (kDisplayW - kAnimW) / 2;
+  constexpr uint32_t kOffY = (kDisplayH - kAnimH) / 2;
+  constexpr uint32_t kPitch = 64;
+  constexpr size_t kBufSize = static_cast<size_t>(kPitch) * kDisplayH;
+
+  struct PaddedMarginCase {
+    const char* name = nullptr;
+    uint32_t drm_format = 0;
+    uint32_t bytes_per_pixel = 0;
+    std::vector<uint8_t> expected_black;
+  };
+
+  const std::vector<PaddedMarginCase> cases = {
+      {
+          .name = "ARGB8888",
+          .drm_format = DRM_FORMAT_ARGB8888,
+          .bytes_per_pixel = 4,
+          .expected_black = PixelBytes<uint32_t>(0xFF000000U),
+      },
+      {
+          .name = "ABGR16161616F",
+          .drm_format = DRM_FORMAT_ABGR16161616F,
+          .bytes_per_pixel = 8,
+          .expected_black = PixelBytes<uint64_t>(0x3C00000000000000ULL),
+      },
+  };
+
+  for (const auto& tc : cases) {
+    AnimationHeader header{};
+    header.width = kAnimW;
+    header.height = kAnimH;
+    header.format = tc.drm_format;
+    SetHeader(header);
+    SetOffsets(kOffX, kOffY);
+    SetBufferPitch(0, kPitch);
+
+    std::vector<uint8_t> buf(kBufSize, 0x5AU);
+    TriggerFillOpaqueBlackMargins(buf.data(), buf.size(), /*idx=*/0, kDisplayW,
+                                  kDisplayH, tc.drm_format);
+
+    const std::vector<uint8_t> untouched_pixel(tc.bytes_per_pixel, 0x5AU);
+    const size_t row_bytes = static_cast<size_t>(kDisplayW) *
+                             tc.bytes_per_pixel;
+    for (uint32_t y = 0; y < kDisplayH; ++y) {
+      const size_t row_off = static_cast<size_t>(y) * kPitch;
+      for (uint32_t x = 0; x < kDisplayW; ++x) {
+        const bool in_center = (x >= kOffX && x < kOffX + kAnimW &&
+                                y >= kOffY && y < kOffY + kAnimH);
+        const size_t px_off = row_off +
+                              (static_cast<size_t>(x) * tc.bytes_per_pixel);
+        std::vector<uint8_t> actual(tc.bytes_per_pixel);
+        for (size_t b = 0; b < tc.bytes_per_pixel; ++b) {
+          actual[b] = buf[px_off + b];
+        }
+        EXPECT_EQ(actual, in_center ? untouched_pixel : tc.expected_black)
+            << tc.name << " at (" << x << ", " << y << ")";
+      }
+      if (y >= kOffY && y < kOffY + kAnimH) {
+        for (size_t b = row_bytes; b < kPitch; ++b) {
+          EXPECT_EQ(buf[row_off + b], 0x5AU)
+              << tc.name << " padding byte y=" << y << " b=" << b;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(EarlyBootAnimationTest,
+       ValidateAndPresentFrameSkipsClientFallbackAndRestoresDeviceType) {
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(16, 16, 60);
+  ASSERT_NE(display, nullptr);
+  ASSERT_NE(display->GetCurrentConfig(), nullptr);
+  RecreateAnim(display);
+
+  AnimationHeader header{};
+  std::memcpy(header.magic.data(), "RAWF", 4);
+  header.width = 8;
+  header.height = 8;
+  header.fps = 60;
+  header.num_frames = 3;
+  header.format = DRM_FORMAT_ARGB8888;
+  SetHeader(header);
+
+  ASSERT_TRUE(
+      TriggerAllocateBuffers(DRM_FORMAT_ARGB8888, display->GetCurrentConfig()));
+
+  ASSERT_TRUE(display->CreateLayer(GetEarlyAnimLayerId()));
+  SetAnimLayerCreated(true);
+  HwcLayer* anim_layer = display->get_layer(GetEarlyAnimLayerId());
+  ASSERT_NE(anim_layer, nullptr);
+  anim_layer->SetLayerProperties({
+      .blend_mode = BufferBlendMode::kNone,
+      .sample_range = BufferSampleRange::kFullRange,
+      .colorspace = HwcColorspace::kBt709,
+      .transfer_func = TransferFunction::kSrgb,
+      .composition_type = CompositionType::kDevice,
+      .display_frame = DstRectInfo{.i_rect = IRect{.left = 0,
+                                                   .top = 0,
+                                                   .right = 16,
+                                                   .bottom = 16}},
+      .alpha = 1.0F,
+      .source_crop = SrcRectInfo{.f_rect = FRect{.left = 0.0F,
+                                                 .top = 0.0F,
+                                                 .right = 16.0F,
+                                                 .bottom = 16.0F}},
+      .z_order = 0,
+  });
+
+  ASSERT_TRUE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/0, /*frame_count=*/0));
+  EXPECT_EQ(GetFrontBufferIdx(), 0U);
+  EXPECT_EQ(anim_layer->GetSfType(), CompositionType::kDevice);
+
+  // Trigger a CtmByGpu() fallback to kClient (simulating client setColorMode /
+  // unpopulated client layers before executeCommands()).
+  HalColorTransformMatrix offset_ctm = kIdentityMatrix;
+  offset_ctm[14] = 0.25F;
+  display->SetColorTransformMatrix(offset_ctm);
+  ASSERT_TRUE(display->CtmByGpu());
+
+  EXPECT_FALSE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/1, /*frame_count=*/1));
+  EXPECT_EQ(anim_layer->GetValidatedType(), CompositionType::kClient);
+  EXPECT_EQ(anim_layer->GetSfType(), CompositionType::kDevice);
+  EXPECT_EQ(GetFrontBufferIdx(), 0U);
+  EXPECT_EQ(GetBufferReleaseFence(0), nullptr);
+  EXPECT_EQ(GetBufferReleaseFence(1), nullptr);
+
+  // Once the fallback condition clears, the next frame must re-stage kDevice
+  // and resume normal presentation.
+  display->SetColorTransformMatrix(kIdentityMatrix);
+  ASSERT_FALSE(display->CtmByGpu());
+
+  ASSERT_TRUE(
+      TriggerValidateAndPresentFrame(/*back_idx=*/1, /*frame_count=*/2));
+  EXPECT_EQ(anim_layer->GetSfType(), CompositionType::kDevice);
+  EXPECT_EQ(GetFrontBufferIdx(), 1U);
+
+  TriggerFreeBuffers();
+}
+
+TEST_F(EarlyBootAnimationTest,
+       BindDisplayLockedStartPresentAndStopSynchronizesViaDrmHwc) {
+  AnimationHeader valid{};
+  std::memcpy(valid.magic.data(), "RAWF", 4);
+  valid.width = 4;
+  valid.height = 4;
+  valid.fps = 240;
+  valid.num_frames = 3;
+  valid.format = DRM_FORMAT_ARGB8888;
+  std::vector<uint8_t> pixels(static_cast<size_t>(valid.width) * valid.height *
+                                  4 * valid.num_frames,
+                              0x5AU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &valid, sizeof(valid)),
+            static_cast<ssize_t>(sizeof(valid)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  const ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  // Provide 60Hz preferred and 120Hz candidate so Start() exercises SetConfig()
+  // under the lock alongside PresentFrame() commits.
+  HwcDisplay* display = CreateBoundPrimaryDisplayWithModes(
+      {CreateFakeDrmMode(16, 16, 60, DRM_MODE_TYPE_PREFERRED, "16p60"),
+       CreateFakeDrmMode(16, 16, 120, 0, "16p120")});
+  ASSERT_NE(display, nullptr);
+
+  size_t hook_commits = 0;
+  std::atomic<size_t> commits_with_main_lock_held{0};
+  GetFakeAtomicCommitSink()->SetExecuteCommitHook(
+      [&](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+              commit_args) {
+        std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>> results;
+        results.reserve(commit_args.size());
+        for (const auto& [manager, _] : commit_args) {
+          results.emplace_back(manager, AtomicCommitResult{});
+        }
+        ++hook_commits;
+        bool main_lock_held = false;
+        std::thread probe([&]() {
+          const std::unique_lock<std::mutex>
+              lock(GetStubHwc().GetResMan().GetMainLock(), std::try_to_lock);
+          main_lock_held = !lock.owns_lock();
+        });
+        probe.join();
+        if (main_lock_held) {
+          ++commits_with_main_lock_held;
+        }
+        return CommitStatusOr<
+            std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+            results);
+      });
+
+  const ScopedTestProperty enable_prop("vendor.hwc.drm.bootanim.enable", "1");
+  ASSERT_TRUE(CreateAnimInstance(display, &GetStubHwc()));
+  ASSERT_TRUE(TriggerStart());
+
+  // Exercise concurrent GetMutableDisplay() mutations (the ComposerClient lock
+  // pattern) while playback locks GetMainLock() followed by displays_mutex_.
+  constexpr ILayerId kClientLayerId = 1;
+  std::thread binder_mutator([&]() {
+    for (int i = 0; i < 10; ++i) {
+      auto locked = GetStubHwc().GetMutableDisplay(kPrimaryDisplay);
+      if (locked) {
+        (void)locked->Get().CreateLayer(kClientLayerId);
+        (void)locked->Get().DestroyLayer(kClientLayerId);
+      }
+    }
+  });
+  WaitForCompletion();
+  binder_mutator.join();
+  TriggerStop();
+  GetFakeAtomicCommitSink()->SetExecuteCommitHook(nullptr);
+
+  // Expect 1 SetConfig commit in Start() + 3 frame commits in PresentFrame().
+  EXPECT_EQ(hook_commits, 4U);
+  EXPECT_EQ(commits_with_main_lock_held.load(), 4U);
+  EXPECT_EQ(display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kCleanup);
+  EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
+}
+
+TEST_F(EarlyBootAnimationTest, StartFailsWhenNonNullHwcLacksBoundDisplay) {
+  AnimationHeader valid{};
+  std::memcpy(valid.magic.data(), "RAWF", 4);
+  valid.width = 4;
+  valid.height = 4;
+  valid.fps = 60;
+  valid.num_frames = 1;
+  valid.format = DRM_FORMAT_ARGB8888;
+  std::vector<uint8_t> pixels(static_cast<size_t>(valid.width) * valid.height *
+                                  4,
+                              0x7FU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &valid, sizeof(valid)),
+            static_cast<ssize_t>(sizeof(valid)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+
+  HwcDisplay* standalone_display = nullptr;
+  {
+    const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                             "0");
+    const ScopedTestProperty exit_prop("service.bootanim.exit", "1");
+    standalone_display = CreatePrimaryDisplayWithPipeline(16, 16, 60);
+  }
+  ASSERT_NE(standalone_display, nullptr);
+  standalone_display->SetBootAnimationState(
+      HwcDisplay::BootAnimationState::kActive);
+
+  ASSERT_TRUE(CreateAnimInstance(standalone_display, &GetStubHwc()));
+  EXPECT_FALSE(TriggerStart());
+  // Start() must not mutate an unregistered display when lookup via DrmHwc
+  // fails, while still marking early boot animation completed.
+  EXPECT_EQ(standalone_display->GetBootAnimationState(),
+            HwcDisplay::BootAnimationState::kActive);
   EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
 }
 // NOLINTEND(readability-magic-numbers)

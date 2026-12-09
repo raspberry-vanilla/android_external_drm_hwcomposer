@@ -70,6 +70,9 @@ uint32_t BufferInfoGetter::DrmFormatToBpp(uint32_t format) {
     case DRM_FORMAT_RGBA1010102:
     case DRM_FORMAT_RGBX1010102:
       return 32;
+    case DRM_FORMAT_RGB888:
+    case DRM_FORMAT_BGR888:
+      return 24;
     case DRM_FORMAT_RGB565:
     case DRM_FORMAT_BGR565:
       return 16;

@@ -40,6 +40,11 @@ TEST(BufferInfoGetterTest, DrmFormatToBpp10BitFormats) {
   EXPECT_EQ(BufferInfoGetter::DrmFormatToBpp(DRM_FORMAT_RGBX1010102), 32U);
 }
 
+TEST(BufferInfoGetterTest, DrmFormatToBpp24BitFormats) {
+  EXPECT_EQ(BufferInfoGetter::DrmFormatToBpp(DRM_FORMAT_RGB888), 24U);
+  EXPECT_EQ(BufferInfoGetter::DrmFormatToBpp(DRM_FORMAT_BGR888), 24U);
+}
+
 TEST(BufferInfoGetterTest, DrmFormatToBpp16BitFormats) {
   EXPECT_EQ(BufferInfoGetter::DrmFormatToBpp(DRM_FORMAT_RGB565), 16U);
   EXPECT_EQ(BufferInfoGetter::DrmFormatToBpp(DRM_FORMAT_BGR565), 16U);

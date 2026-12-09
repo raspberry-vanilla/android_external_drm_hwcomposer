@@ -33,28 +33,45 @@
 #include <utility>
 #include <vector>
 
+#include <cutils/native_handle.h>
 #include <cutils/trace.h>  // IWYU pragma: keep
+#include <drm_fourcc.h>
 #include <fcntl.h>         // IWYU pragma: keep
 #include <linux/dma-buf.h>
 #if HAS_LZ4
 #include <lz4.h>
 #endif
+#include <sync/sync.h>
 #include <sys/ioctl.h>  // IWYU pragma: keep
 #include <sys/mman.h>   // IWYU pragma: keep
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utils/Errors.h>
 #include <utils/Trace.h>  // IWYU pragma: keep
 #include <xf86drm.h>      // IWYU pragma: keep
 
+#ifdef __BIONIC__
+#include <ui/GraphicBuffer.h>
+#include <ui/GraphicBufferAllocator.h>
+#include <ui/GraphicBufferMapper.h>
+#include <ui/PixelFormat.h>
+#include <ui/Rect.h>
+#endif
+
 #include "bufferinfo/BufferInfo.h"
 #include "bufferinfo/BufferInfoGetter.h"
+#include "bufferinfo/GrallocBufferCache.h"
 #include "compositor/DisplayInfo.h"
 #include "compositor/LayerData.h"
+#include "compositor/LayerToPlaneJoiningPlan.h"
 #include "drm/AtomicStateManager.h"
 #include "drm/CommitStatus.h"
 #include "drm/DrmDevice.h"
 #include "drm/DrmDisplayPipeline.h"
+#include "drm/DrmFbImporter.h"
+#include "drm/DrmHwc.h"
+#include "drm/ResourceManager.h"
 #include "hwc/HwcDisplay.h"
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
@@ -67,22 +84,234 @@ namespace android::drm_hwcomposer {
 
 namespace {
 
+void WaitForFence(const SharedFd& fence, const char* context) {
+  if (!fence || *fence < 0) {
+    return;
+  }
+  constexpr int kFenceTimeoutMs = 500;
+  const int sync_err = sync_wait(*fence, kFenceTimeoutMs);
+  if (sync_err != 0) {
+    ALOGE("EarlyBootAnimation: %s sync_wait(fd=%i) failed: %d (errno=%d)",
+          context, *fence, sync_err, errno);
+  }
+}
+
+#ifdef __BIONIC__
+class DeferredGrallocBufferCleanup {
+ public:
+  DeferredGrallocBufferCleanup(BufferInfo bi,
+                               std::shared_ptr<IDrmFbIdHandle> fb_id_handle,
+                               buffer_handle_t gralloc_handle)
+      : bi_(std::move(bi)),
+        fb_id_handle_(std::move(fb_id_handle)),
+        gralloc_handle_(gralloc_handle) {
+  }
+
+  ~DeferredGrallocBufferCleanup() {
+    bi_ = {};
+    fb_id_handle_.reset();
+    if (gralloc_handle_ != nullptr) {
+      android::GraphicBufferAllocator::get().free(gralloc_handle_);
+    }
+  }
+
+  DeferredGrallocBufferCleanup(const DeferredGrallocBufferCleanup&) = delete;
+  DeferredGrallocBufferCleanup& operator=(const DeferredGrallocBufferCleanup&) =
+      delete;
+
+ private:
+  BufferInfo bi_;
+  std::shared_ptr<IDrmFbIdHandle> fb_id_handle_;
+  buffer_handle_t gralloc_handle_ = nullptr;
+};
+#endif
+
+class ScopedGraphicBufferLock {
+ public:
+#ifdef __BIONIC__
+  ScopedGraphicBufferLock(buffer_handle_t handle, uint32_t width,
+                          uint32_t height, int fence_fd = -1)
+      : handle_(handle) {
+    if (handle_ != nullptr) {
+      android::Rect bounds(static_cast<int32_t>(width),
+                           static_cast<int32_t>(height));
+      status_ = android::GraphicBufferMapper::get()
+                    .lockAsync(handle_,
+                               android::GraphicBuffer::USAGE_SW_WRITE_OFTEN,
+                               bounds, &vaddr_, fence_fd);
+    } else if (fence_fd >= 0) {
+      close(fence_fd);
+    }
+  }
+
+  ~ScopedGraphicBufferLock() {
+    if (handle_ != nullptr && status_ == android::OK) {
+      android::GraphicBufferMapper::get().unlock(handle_);
+    }
+  }
+#else
+  ScopedGraphicBufferLock(buffer_handle_t /*handle*/, uint32_t /*width*/,
+                          uint32_t /*height*/, int fence_fd = -1) {
+    if (fence_fd >= 0) {
+      close(fence_fd);
+    }
+  }
+#endif
+
+  ScopedGraphicBufferLock(const ScopedGraphicBufferLock&) = delete;
+  ScopedGraphicBufferLock& operator=(const ScopedGraphicBufferLock&) = delete;
+
+  [[nodiscard]] status_t Status() const {
+    return status_;
+  }
+  [[nodiscard]] void* Vaddr() const {
+    return vaddr_;
+  }
+
+ private:
+#ifdef __BIONIC__
+  buffer_handle_t handle_ = nullptr;
+#endif
+  status_t status_ = android::UNKNOWN_ERROR;
+  void* vaddr_ = nullptr;
+};
+
+#ifdef __BIONIC__
+std::optional<android::PixelFormat> DrmFormatToPixelFormat(
+    uint32_t drm_format) {
+  switch (drm_format) {
+    case DRM_FORMAT_ABGR8888:
+      return android::PIXEL_FORMAT_RGBA_8888;
+    case DRM_FORMAT_XBGR8888:
+      return android::PIXEL_FORMAT_RGBX_8888;
+    case DRM_FORMAT_ARGB8888:
+    case DRM_FORMAT_XRGB8888:
+      return android::PIXEL_FORMAT_BGRA_8888;
+    case DRM_FORMAT_BGR888:
+      return android::PIXEL_FORMAT_RGB_888;
+    case DRM_FORMAT_RGB565:
+      return android::PIXEL_FORMAT_RGB_565;
+    case DRM_FORMAT_ABGR2101010:
+    case DRM_FORMAT_XBGR2101010:
+      return android::PIXEL_FORMAT_RGBA_1010102;
+    case DRM_FORMAT_ABGR16161616F:
+    case DRM_FORMAT_XBGR16161616F:
+      return android::PIXEL_FORMAT_RGBA_FP16;
+    default:
+      return std::nullopt;
+  }
+}
+#endif
+
 constexpr double kNanosecondsPerSecond = 1e9;
+constexpr uint32_t kOpaqueBlackArgb8888 = 0xFF000000U;
+constexpr uint32_t kOpaqueBlackRgba8888 = 0x000000FFU;
+constexpr uint32_t kOpaqueBlackArgb2101010 = 0xC0000000U;
+constexpr uint32_t kOpaqueBlackRgba1010102 = 0x00000003U;
+
+template <typename PixelT>
+void FillPixelPattern(void* dst, size_t size_bytes, PixelT pixel_value) {
+  const size_t num_pixels = size_bytes / sizeof(PixelT);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if ((reinterpret_cast<uintptr_t>(dst) % alignof(PixelT)) == 0) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    auto* pixels = reinterpret_cast<PixelT*>(dst);
+    std::fill_n(pixels, num_pixels, pixel_value);
+  } else {
+    auto* out = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < num_pixels; ++i) {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+      std::memcpy(out + (i * sizeof(PixelT)), &pixel_value, sizeof(PixelT));
+    }
+  }
+  const size_t rem = size_bytes % sizeof(PixelT);
+  if (rem > 0) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    std::memset(static_cast<uint8_t*>(dst) + (num_pixels * sizeof(PixelT)), 0,
+                rem);
+  }
+}
+
+void FillOpaqueBlack(void* dst, size_t size_bytes, uint32_t drm_format) {
+  if (dst == nullptr || size_bytes == 0) {
+    return;
+  }
+  uint32_t black_pixel = kOpaqueBlackArgb8888;
+  switch (drm_format) {
+    case DRM_FORMAT_RGB565:
+    case DRM_FORMAT_BGR565:
+    case DRM_FORMAT_RGB888:
+    case DRM_FORMAT_BGR888:
+      std::memset(dst, 0, size_bytes);
+      return;
+    case DRM_FORMAT_ABGR16161616F:
+    case DRM_FORMAT_XBGR16161616F: {
+      constexpr uint64_t kOpaqueBlackAbgrFp16 = 0x3C00000000000000ULL;
+      FillPixelPattern(dst, size_bytes, kOpaqueBlackAbgrFp16);
+      return;
+    }
+    case DRM_FORMAT_RGBA8888:
+    case DRM_FORMAT_BGRA8888:
+      black_pixel = kOpaqueBlackRgba8888;
+      break;
+    case DRM_FORMAT_ARGB2101010:
+    case DRM_FORMAT_ABGR2101010:
+    case DRM_FORMAT_XRGB2101010:
+    case DRM_FORMAT_XBGR2101010:
+      black_pixel = kOpaqueBlackArgb2101010;
+      break;
+    case DRM_FORMAT_RGBA1010102:
+    case DRM_FORMAT_BGRA1010102:
+    case DRM_FORMAT_RGBX1010102:
+    case DRM_FORMAT_BGRX1010102:
+      black_pixel = kOpaqueBlackRgba1010102;
+      break;
+    default:
+      black_pixel = kOpaqueBlackArgb8888;
+      break;
+  }
+  FillPixelPattern(dst, size_bytes, black_pixel);
+}
+
+template <typename Fn>
+bool WithLockedDisplay(HwcDisplay* display, DrmHwc* hwc, Fn&& fn) {
+  if (display == nullptr) {
+    return false;
+  }
+  if (hwc == nullptr) {
+    return std::forward<Fn>(fn)(*display);
+  }
+  std::scoped_lock main_lock(hwc->GetResMan().GetMainLock());
+  auto locked_display = hwc->GetMutableDisplay(display->GetHandle());
+  if (!locked_display) {
+    ALOGE("EarlyBootAnimation: Display %" PRIu64 " is not registered",
+          display->GetHandle());
+    return false;
+  }
+  if (&locked_display->Get() != display) {
+    ALOGE("EarlyBootAnimation: Display %" PRIu64 " pointer mismatch",
+          display->GetHandle());
+    return false;
+  }
+  return std::forward<Fn>(fn)(locked_display->Get());
+}
 
 }  // namespace
 
 std::unique_ptr<EarlyBootAnimation> EarlyBootAnimation::CreateInstance(
-    HwcDisplay* display) {
+    HwcDisplay* display, DrmHwc* hwc) {
   auto anim = std::unique_ptr<EarlyBootAnimation>(
-      new EarlyBootAnimation(display));
+      new EarlyBootAnimation(display, hwc));
   if (!anim->Init()) {
     return nullptr;
   }
   return anim;
 }
 
-EarlyBootAnimation::EarlyBootAnimation(HwcDisplay* display)
-    : display_(display), animation_path_(Properties::EarlyBootAnimationPath()) {
+EarlyBootAnimation::EarlyBootAnimation(HwcDisplay* display, DrmHwc* hwc)
+    : display_(display),
+      hwc_(hwc),
+      animation_path_(Properties::EarlyBootAnimationPath()) {
 }
 
 EarlyBootAnimation::~EarlyBootAnimation() {
@@ -141,65 +370,82 @@ bool EarlyBootAnimation::Start() {
     return false;
   }
 
-  if (display_ == nullptr || display_->IsInHeadlessMode()) {
+  if (display_ == nullptr) {
     ALOGE("EarlyBootAnimation: No display configured");
     Stop();
     return false;
   }
 
-  display_->SetBootAnimationState(HwcDisplay::BootAnimationState::kActive);
-  const auto brightness_nits = static_cast<float>(
-      Properties::EarlyBootAnimationBrightnessNits());
-  const float max_lum = display_->GetMaxLuminance();
-  const float brightness = std::clamp(brightness_nits / max_lum, kMinBrightness,
-                                      kMaxBrightness);
-  display_->SetBrightness(brightness);
-  display_->SetBrightnessNits(brightness_nits);
-  const HwcDisplayConfig* current_config = display_->GetCurrentConfig();
-  if (current_config == nullptr) {
-    ALOGE("EarlyBootAnimation: No current display config");
-    Stop();
-    return false;
-  }
-  ConfigId best_config_id = SelectBestConfig(current_config,
-                                             display_->GetDisplayConfigs(),
-                                             static_cast<float>(header_.fps));
+  float vrefresh = 0.0F;
+  const bool initialized = WithLockedDisplay(
+      display_, hwc_, [this, &vrefresh](HwcDisplay& display) -> bool {
+        if (display.IsInHeadlessMode()) {
+          ALOGE("EarlyBootAnimation: No display configured");
+          return false;
+        }
 
-  ALOGD("EarlyBootAnimation: Existing config is %u (%ux%u @ %.2f Hz)",
-        current_config->id, current_config->mode.GetRawMode().hdisplay,
-        current_config->mode.GetRawMode().vdisplay,
-        current_config->mode.GetVRefresh());
-  if (best_config_id != current_config->id) {
-    const auto set_config_err = display_->SetConfig(best_config_id);
-    if (set_config_err != HwcDisplay::ConfigError::kNone) {
-      ALOGW(
-          "EarlyBootAnimation: Failed to switch to config %u, continuing with "
-          "config %u: err=%d",
-          best_config_id, current_config->id, static_cast<int>(set_config_err));
-    } else {
-      current_config = display_->GetCurrentConfig();
-      if (current_config == nullptr) {
-        ALOGE("EarlyBootAnimation: No current display config after SetConfig");
-        Stop();
-        return false;
-      }
-      ALOGD("EarlyBootAnimation: New config is %u (%ux%u @ %.2f Hz)",
-            current_config->id, current_config->mode.GetRawMode().hdisplay,
-            current_config->mode.GetRawMode().vdisplay,
-            current_config->mode.GetVRefresh());
-    }
-  }
+        display.SetBootAnimationState(HwcDisplay::BootAnimationState::kActive);
+        // Power on display pipeline before config selection so early frames
+        // are actively scanned out to panel.
+        display.SetPowerMode(HwcDisplay::PowerMode::kOn);
+        const auto brightness_nits = static_cast<float>(
+            Properties::EarlyBootAnimationBrightnessNits());
+        const float max_lum = display.GetMaxLuminance();
+        const float brightness = std::clamp(brightness_nits / max_lum,
+                                            kMinBrightness, kMaxBrightness);
+        display.SetBrightness(brightness);
+        display.SetBrightnessNits(brightness_nits);
+        const HwcDisplayConfig* current_config = display.GetCurrentConfig();
+        if (current_config == nullptr) {
+          ALOGE("EarlyBootAnimation: No current display config");
+          return false;
+        }
+        ConfigId best_config_id = SelectBestConfig(current_config,
+                                                   display.GetDisplayConfigs(),
+                                                   static_cast<float>(
+                                                       header_.fps));
 
-  // Match sleep duration to the panel's actual refresh rate to avoid clock
-  // drift (e.g. 59.94Hz), and use multiplier for high refresh panels (e.g.
-  // 120Hz).
-  float vrefresh = current_config != nullptr
-                       ? current_config->mode.GetVRefresh()
-                       : static_cast<float>(header_.fps);
-  frame_duration_ = CalculateFrameDuration(vrefresh, header_.fps);
+        ALOGD("EarlyBootAnimation: Existing config is %u (%ux%u @ %.2f Hz)",
+              current_config->id, current_config->mode.GetRawMode().hdisplay,
+              current_config->mode.GetRawMode().vdisplay,
+              current_config->mode.GetVRefresh());
+        if (best_config_id != current_config->id) {
+          const auto set_config_err = display.SetConfig(best_config_id);
+          if (set_config_err != HwcDisplay::ConfigError::kNone) {
+            ALOGW(
+                "EarlyBootAnimation: Failed to switch to config %u, continuing "
+                "with config %u: err=%d",
+                best_config_id, current_config->id,
+                static_cast<int>(set_config_err));
+          } else {
+            current_config = display.GetCurrentConfig();
+            if (current_config == nullptr) {
+              ALOGE(
+                  "EarlyBootAnimation: No current display config after "
+                  "SetConfig");
+              return false;
+            }
+            ALOGD("EarlyBootAnimation: New config is %u (%ux%u @ %.2f Hz)",
+                  current_config->id,
+                  current_config->mode.GetRawMode().hdisplay,
+                  current_config->mode.GetRawMode().vdisplay,
+                  current_config->mode.GetVRefresh());
+          }
+        }
 
-  if (!AllocateBuffers(header_.format, current_config)) {
-    ALOGE("EarlyBootAnimation: Failed to allocate buffers");
+        // Match sleep duration to the panel's actual refresh rate to avoid
+        // clock drift (e.g. 59.94Hz), and use multiplier for high refresh
+        // panels (e.g. 120Hz).
+        vrefresh = current_config->mode.GetVRefresh();
+        frame_duration_ = CalculateFrameDuration(vrefresh, header_.fps);
+
+        if (!AllocateBuffers(header_.format, current_config)) {
+          ALOGE("EarlyBootAnimation: Failed to allocate buffers");
+          return false;
+        }
+        return true;
+      });
+  if (!initialized) {
     Stop();
     return false;
   }
@@ -327,7 +573,7 @@ void EarlyBootAnimation::WaitForCompletion() {
                                      Properties::EarlyBootAnimationHoldMs()) +
                                  std::chrono::milliseconds(
                                      header_.hold_duration_ms);
-  static constexpr auto kWatchdogBuffer = std::chrono::seconds(3);
+  static constexpr auto kWatchdogBuffer = std::chrono::seconds(5);
   const auto max_wait_duration = expected_duration + kWatchdogBuffer;
 
   ALOGD(
@@ -338,7 +584,9 @@ void EarlyBootAnimation::WaitForCompletion() {
               max_wait_duration)
               .count()));
 
-  if (!cv_.wait_for(lock, max_wait_duration, [this] {
+  const auto wait_deadline = std::chrono::steady_clock::now() +
+                             max_wait_duration;
+  if (!cv_.wait_until(lock, wait_deadline, [this] {
         return state_ == AnimationState::kCompleted ||
                state_ == AnimationState::kStopped;
       })) {
@@ -365,16 +613,23 @@ void EarlyBootAnimation::Stop() {
       thread_.join();
     }
 
-    // Wait for any in-flight non-blocking pageflip to latch at vblank before
-    // destroying the dumb buffers and DRM framebuffers in FreeBuffers().
-    WaitForLastFrame();
-
     fd_.reset();
-    FreeBuffers();
-    if (display_ != nullptr &&
-        display_->GetBootAnimationState() ==
-            HwcDisplay::BootAnimationState::kActive) {
-      display_->SetBootAnimationState(HwcDisplay::BootAnimationState::kCleanup);
+    const bool
+        locked = WithLockedDisplay(display_, hwc_, [this](HwcDisplay& display) {
+          // Wait for any in-flight non-blocking pageflip to latch at vblank
+          // before destroying the dumb buffers and DRM framebuffers in
+          // FreeBuffers().
+          WaitForLastFrame();
+          FreeBuffers(/*defer_front_buffer=*/true);
+          if (display.GetBootAnimationState() ==
+              HwcDisplay::BootAnimationState::kActive) {
+            display.SetBootAnimationState(
+                HwcDisplay::BootAnimationState::kCleanup);
+          }
+          return true;
+        });
+    if (!locked) {
+      FreeBuffers(/*defer_front_buffer=*/false, /*display_accessible=*/false);
     }
     Properties::SetEarlyBootAnimationCompleted(true);
     ALOGD("EarlyBootAnimation: Stopped");
@@ -383,13 +638,6 @@ void EarlyBootAnimation::Stop() {
 
 void EarlyBootAnimation::Loop(UniqueFd fd) {
   ATRACE_CALL();
-
-  const HwcDisplayConfig* active_config = display_->GetCurrentConfig();
-  if (active_config == nullptr) {
-    ALOGE("EarlyBootAnimation: No active config");
-    SetAnimationState(AnimationState::kCompleted);
-    return;
-  }
 
   if (!fd) {
     ALOGE("EarlyBootAnimation: Invalid animation file descriptor in loop");
@@ -455,16 +703,22 @@ void EarlyBootAnimation::Loop(UniqueFd fd) {
       }
     }
 
-    if (!PresentFrame(back_idx, frame_count)) {
-      ALOGE(
-          "EarlyBootAnimation: Failed to present frame %u, stopping animation",
-          frame_count);
-      break;
+    const bool presented = PresentFrame(back_idx, frame_count);
+    if (!presented) {
+      if (frame_count == 0) {
+        ALOGE(
+            "EarlyBootAnimation: Failed to present frame %u, stopping "
+            "animation",
+            frame_count);
+        break;
+      }
+      ALOGW("EarlyBootAnimation: Failed to present frame %u, dropping frame",
+            frame_count);
     }
 
-    if (frame_count == 0) {
-      const auto first_frame_hold = std::chrono::milliseconds(
-          Properties::EarlyBootAnimationHoldMs());
+    const auto hold_ms = Properties::EarlyBootAnimationHoldMs();
+    if (frame_count == 0 && hold_ms > 0) {
+      const auto first_frame_hold = std::chrono::milliseconds(hold_ms);
       ALOGD("EarlyBootAnimation: First frame committed, holding for %lldms",
             static_cast<long long>(first_frame_hold.count()));
       {
@@ -487,7 +741,9 @@ void EarlyBootAnimation::Loop(UniqueFd fd) {
       hold_count = 1;
     }
 
-    back_idx = 1 - back_idx;
+    if (presented) {
+      back_idx = 1 - back_idx;
+    }
     frame_count++;
 
     {
@@ -679,9 +935,33 @@ bool EarlyBootAnimation::WriteFrameToDmaBuf(
     return false;
   }
 
-  auto* dst = static_cast<uint8_t*>(buffers_[back_idx].mmap_addr);
+  uint8_t* dst = nullptr;
+  std::optional<ScopedGraphicBufferLock> buffer_lock;
+  if (buffers_[back_idx].gralloc_handle == nullptr) {
+    dst = static_cast<uint8_t*>(buffers_[back_idx].mmap_addr);
+  } else {
+    int fence_fd = -1;
+    if (wait_for_recycle) {
+      if (buffers_[back_idx].release_fence) {
+        fence_fd = DupFd(buffers_[back_idx].release_fence);
+        buffers_[back_idx].release_fence.reset();
+      } else {
+        WaitForLastFrame();
+      }
+    }
+    buffer_lock.emplace(buffers_[back_idx].gralloc_handle,
+                        buffers_[back_idx].bi.width,
+                        buffers_[back_idx].bi.height, fence_fd);
+    if (buffer_lock->Status() != android::OK) {
+      ALOGE("EarlyBootAnimation: GraphicBufferMapper lock failed (err=%d)",
+            buffer_lock->Status());
+      return false;
+    }
+    dst = static_cast<uint8_t*>(buffer_lock->Vaddr());
+  }
+
   if (dst == nullptr) {
-    ALOGE("EarlyBootAnimation: Null mmap destination pointer for buffer %d",
+    ALOGE("EarlyBootAnimation: Null destination pointer for buffer %d",
           back_idx);
     return false;
   }
@@ -712,129 +992,432 @@ bool EarlyBootAnimation::WriteFrameToDmaBuf(
   }
 
   int prime_fd = buffers_[back_idx].prime_fd;
-  if (prime_fd < 0) {
-    ALOGE("EarlyBootAnimation: Invalid prime_fd");
-    return false;
-  }
-
-  // Only wait before CPU writes when recycling a buffer that was previously
-  // scanned out (frames >= buffers_.size()); idle initial buffers can be
-  // populated while the prior frame's non-blocking flip is still in flight.
-  if (wait_for_recycle) {
-    WaitForLastFrame();
-  }
-
   struct dma_buf_sync sync_args{};
-
-  // DMA_BUF_IOCTL_SYNC ensures CPU cache lines are flushed to device-visible
-  // memory for cached DMA buffers.
-  sync_args.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
   int ret = 0;
-  // DMA_BUF_IOCTL_SYNC can be interrupted by signals (EINTR) or fail with
-  // EAGAIN if fences are temporarily busy, so retry until completion or a hard
-  // error.
-  do {
-    // NOLINTNEXTLINE(misc-include-cleaner)
-    ret = ioctl(prime_fd, DMA_BUF_IOCTL_SYNC, &sync_args);
-  } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
-  if (ret < 0) {
-    if (errno == ENOTTY) {
-      ALOGW("EarlyBootAnimation: DMA-BUF sync ioctl not supported by driver");
-    } else {
-      ALOGE("EarlyBootAnimation: DMA_BUF_SYNC_START failed (errno=%d)", errno);
+
+  if (buffers_[back_idx].gralloc_handle == nullptr) {
+    if (prime_fd < 0) {
+      ALOGE("EarlyBootAnimation: Invalid prime_fd");
       return false;
+    }
+
+    // Only wait before CPU writes when recycling a buffer that was previously
+    // scanned out (frames >= buffers_.size()); idle initial buffers can be
+    // populated while the prior frame's non-blocking flip is still in flight.
+    if (wait_for_recycle) {
+      if (buffers_[back_idx].release_fence) {
+        WaitForFence(buffers_[back_idx].release_fence, "write recycle fence");
+        buffers_[back_idx].release_fence.reset();
+      } else {
+        WaitForLastFrame();
+      }
+    }
+
+    // DMA_BUF_IOCTL_SYNC ensures CPU cache lines are flushed to device-visible
+    // memory for cached DMA buffers.
+    sync_args.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+    // DMA_BUF_IOCTL_SYNC can be interrupted by signals (EINTR) or fail with
+    // EAGAIN if fences are temporarily busy, so retry until completion or a
+    // hard error.
+    do {
+      // NOLINTNEXTLINE(misc-include-cleaner)
+      ret = ioctl(prime_fd, DMA_BUF_IOCTL_SYNC, &sync_args);
+    } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+    if (ret < 0) {
+      if (errno == ENOTTY) {
+        ALOGW("EarlyBootAnimation: DMA-BUF sync ioctl not supported by driver");
+      } else {
+        ALOGE("EarlyBootAnimation: DMA_BUF_SYNC_START failed (errno=%d)",
+              errno);
+        return false;
+      }
     }
   }
 
-  // Apply offset to center the animation in the full screen buffer
+  // Apply offset to center the animation in the pre-filled opaque-black buffer.
+  const size_t anim_offset = (static_cast<size_t>(offset_y_) *
+                              buffers_[back_idx].pitch) +
+                             (static_cast<size_t>(offset_x_) * bytes_per_pixel);
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-  dst += offset_y_ * buffers_[back_idx].pitch + offset_x_ * bytes_per_pixel;
+  uint8_t* anim_dst = dst + anim_offset;
 
   const uint8_t* src = frame_buf.data();
   const uint32_t pitch = buffers_[back_idx].pitch;
 
   for (uint32_t y = 0; y < header_.height; ++y) {
-    std::memcpy(dst, src, row_bytes);
+    std::memcpy(anim_dst, src, row_bytes);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-    dst += pitch;
+    anim_dst += pitch;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     src += row_bytes;
   }
 
-  sync_args.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-  // Retry on EINTR or EAGAIN until the sync completes or encounters a hard
-  // error.
-  do {
-    // NOLINTNEXTLINE(misc-include-cleaner)
-    ret = ioctl(prime_fd, DMA_BUF_IOCTL_SYNC, &sync_args);
-  } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
-  if (ret < 0) {
-    if (errno == ENOTTY) {
-      ALOGW("EarlyBootAnimation: DMA-BUF sync ioctl not supported by driver");
-    } else {
-      ALOGE("EarlyBootAnimation: DMA_BUF_SYNC_END failed (errno=%d)", errno);
-      return false;
+  if (buffers_[back_idx].gralloc_handle == nullptr) {
+    sync_args.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+    // Retry on EINTR or EAGAIN until the sync completes or encounters a hard
+    // error.
+    do {
+      // NOLINTNEXTLINE(misc-include-cleaner)
+      ret = ioctl(prime_fd, DMA_BUF_IOCTL_SYNC, &sync_args);
+    } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+    if (ret < 0) {
+      if (errno == ENOTTY) {
+        ALOGW("EarlyBootAnimation: DMA-BUF sync ioctl not supported by driver");
+      } else {
+        ALOGE("EarlyBootAnimation: DMA_BUF_SYNC_END failed (errno=%d)", errno);
+        return false;
+      }
     }
   }
 
   return true;
 }
 
-bool EarlyBootAnimation::PresentFrame(int back_idx,
-                                      uint32_t frame_count) const {
-  if (state_ != AnimationState::kRunning || display_->IsInHeadlessMode()) {
+bool EarlyBootAnimation::PresentFrame(int back_idx, uint32_t frame_count) {
+  if (state_ != AnimationState::kRunning || display_ == nullptr) {
     ALOGE(
         "EarlyBootAnimation: Attempting to present frames for a stopped "
-        "animation or headless display");
+        "animation or null display");
     return false;
   }
 
-  const HwcDisplayConfig* current_config = display_->GetCurrentConfig();
-  if (current_config == nullptr) {
-    ALOGE("EarlyBootAnimation: No active display config for frame %u",
-          frame_count);
-    return false;
-  }
+  return WithLockedDisplay(
+      display_, hwc_,
+      [this, back_idx, frame_count](HwcDisplay& display) -> bool {
+        if (display.IsInHeadlessMode()) {
+          ALOGE(
+              "EarlyBootAnimation: Attempting to present frames on headless "
+              "display");
+          return false;
+        }
 
-  AtomicCommitArgs
-      commit_args = display_
-                        ->CreateModesetCommit(current_config,
-                                              buffers_[back_idx]
-                                                  .hwc_layer->GetLayerData());
-  // CreateModesetCommit() populates both display_mode and power_mode = kOn for
-  // initial modesets. Clear both so per-frame animation updates execute as
-  // pure seamless plane pageflips rather than power-mode transitions.
-  commit_args.display_mode.reset();
-  commit_args.power_mode.reset();
-  commit_args.seamless = true;
-  commit_args.blocking = false;
+        const HwcDisplayConfig* current_config = display.GetCurrentConfig();
+        if (current_config == nullptr) {
+          ALOGE("EarlyBootAnimation: No active display config for frame %u",
+                frame_count);
+          return false;
+        }
 
-  if (!commit_args.composition) {
-    ALOGE("EarlyBootAnimation: Failed to create composition plan for frame %u",
-          frame_count);
-    return false;
-  }
+        // For Gralloc-allocated buffers (Qualcomm SDM), delegate to the staged
+        // composition path.
+        if (buffers_[back_idx].gralloc_handle != nullptr) {
+          return ValidateAndPresentFrame(back_idx, frame_count);
+        }
 
-  // Initial secondary buffers skipped waiting before memcpy so CPU preparation
-  // could overlap with scanout; wait here before submitting the next
-  // DRM_MODE_ATOMIC_NONBLOCK commit to avoid -EBUSY on the active CRTC.
-  if (frame_count > 0 && frame_count < buffers_.size()) {
-    WaitForLastFrame();
-  }
+        // Non-gralloc path: direct KMS Atomic Commit for DRM dumb buffers.
+        AtomicCommitArgs
+            commit_args = display.CreateModesetCommit(current_config,
+                                                      buffers_[back_idx]
+                                                          .hwc_layer
+                                                          ->GetLayerData());
+        // CreateModesetCommit() populates both display_mode and
+        // power_mode = kOn for initial modesets. Clear both so per-frame
+        // animation updates execute as pure seamless plane pageflips rather
+        // than power-mode transitions.
+        commit_args.display_mode.reset();
+        commit_args.power_mode.reset();
+        commit_args.seamless = true;
+        commit_args.blocking = false;
 
-  auto result = display_->ExecuteAtomicCommit(commit_args);
-  if (!result.IsSuccess()) {
-    ALOGE("EarlyBootAnimation: Failed to commit frame %u, error_code=%d",
-          frame_count, result.GetStatus().error_code);
-    return false;
-  }
-  return true;
+        if (!commit_args.composition) {
+          ALOGE(
+              "EarlyBootAnimation: Failed to create composition plan for "
+              "frame %u",
+              frame_count);
+          return false;
+        }
+
+        // Initial secondary buffers skipped waiting before memcpy so CPU
+        // preparation could overlap with scanout; wait here before submitting
+        // the next DRM_MODE_ATOMIC_NONBLOCK commit to avoid -EBUSY on the
+        // active CRTC.
+        if (frame_count > 0 && frame_count < buffers_.size()) {
+          WaitForLastFrame();
+        }
+
+        auto result = display.ExecuteAtomicCommit(commit_args);
+        if (!result.IsSuccess()) {
+          ALOGE("EarlyBootAnimation: Failed to commit frame %u, error_code=%d",
+                frame_count, result.GetStatus().error_code);
+          return false;
+        }
+        return true;
+      });
 }
 
 void EarlyBootAnimation::WaitForLastFrame() const {
   if (display_ != nullptr && !display_->IsInHeadlessMode() &&
       display_->GetPipe().atomic_state_manager != nullptr) {
     display_->GetPipe().atomic_state_manager->WaitLastFrame();
+  }
+}
+
+bool EarlyBootAnimation::ValidateAndPresentFrame(int back_idx,
+                                                 uint32_t frame_count) {
+  if (display_ == nullptr || buffers_[back_idx].hwc_layer == nullptr) {
+    ALOGE("EarlyBootAnimation: Missing display or buffer for frame %u",
+          frame_count);
+    return false;
+  }
+
+  const auto& layer_data = buffers_[back_idx].hwc_layer->GetLayerData();
+  if (!layer_data.bi.has_value()) {
+    ALOGE("EarlyBootAnimation: Missing BufferInfo for frame %u", frame_count);
+    return false;
+  }
+
+  HwcLayer* anim_layer = display_->get_layer(kEarlyAnimLayerId);
+  if (anim_layer == nullptr) {
+    ALOGE("EarlyBootAnimation: Missing anim_layer for frame %u", frame_count);
+    return false;
+  }
+
+  anim_layer->SetLayerProperties({
+      .buffer =
+          HwcLayer::Buffer{
+              .bi = *layer_data.bi,
+              .fb = layer_data.fb,
+              .fence = {},
+          },
+      .composition_type = CompositionType::kDevice,
+  });
+
+  display_->ValidateStagedComposition();
+  if (anim_layer->GetValidatedType() != CompositionType::kDevice) {
+    ALOGW(
+        "EarlyBootAnimation: Frame %u did not validate for device composition "
+        "(type=%d); skipping present",
+        frame_count, static_cast<int>(anim_layer->GetValidatedType()));
+    return false;
+  }
+  display_->AcceptValidatedComposition();
+  SharedFd out_present_fence;
+  std::vector<HwcDisplay::ReleaseFence> out_release_fences;
+  if (!display_->PresentStagedComposition(std::nullopt, out_present_fence,
+                                          out_release_fences)) {
+    ALOGW("EarlyBootAnimation: PresentStagedComposition failed for frame %u",
+          frame_count);
+    return false;
+  }
+  const auto next_front_idx = static_cast<size_t>(back_idx);
+  if (front_buffer_idx_.has_value() && *front_buffer_idx_ != next_front_idx) {
+    SharedFd prev_release_fence;
+    for (const auto& [layer_id, fence] : out_release_fences) {
+      if (layer_id == kEarlyAnimLayerId) {
+        prev_release_fence = fence;
+        break;
+      }
+    }
+    if (!prev_release_fence) {
+      prev_release_fence = out_present_fence;
+    }
+    buffers_[*front_buffer_idx_].release_fence = std::move(prev_release_fence);
+  }
+  front_buffer_idx_ = next_front_idx;
+  return true;
+}
+
+#ifdef __BIONIC__
+bool EarlyBootAnimation::AllocateGrallocBuffer(size_t idx,
+                                               uint32_t display_width,
+                                               uint32_t display_height,
+                                               uint32_t drm_format) {
+  auto pixel_format = DrmFormatToPixelFormat(drm_format);
+  if (!pixel_format.has_value()) {
+    ALOGE("EarlyBootAnimation: Unsupported DRM format 0x%08x for gralloc",
+          drm_format);
+    return false;
+  }
+
+  if (!gralloc_buffer_cache_.has_value()) {
+    gralloc_buffer_cache_.emplace([this](BufferInfo& b) {
+      return display_->GetPipe().importer->GetOrCreateFbId(&b);
+    });
+  }
+
+  uint32_t stride = 0;
+  status_t err = android::GraphicBufferAllocator::get()
+                     .allocate(display_width, display_height, *pixel_format, 1,
+                               GraphicBuffer::USAGE_HW_COMPOSER |
+                                   GraphicBuffer::USAGE_SW_WRITE_OFTEN,
+                               &buffers_[idx].gralloc_handle, &stride,
+                               "EarlyBootAnimation");
+  if (err != android::OK || buffers_[idx].gralloc_handle == nullptr) {
+    ALOGE("EarlyBootAnimation: Failed to allocate gralloc buffer %zu (err=%d)",
+          idx, err);
+    return false;
+  }
+
+  auto hwc_buf = gralloc_buffer_cache_
+                     ->HandleNextBuffer(buffers_[idx].gralloc_handle,
+                                        SharedFd(), static_cast<int32_t>(idx));
+  if (!hwc_buf.has_value()) {
+    ALOGE("EarlyBootAnimation: HandleNextBuffer failed for gralloc buffer %zu",
+          idx);
+    return false;
+  }
+
+  buffers_[idx].bi = hwc_buf->bi;
+  buffers_[idx].fb_id_handle = hwc_buf->fb;
+  buffers_[idx].pitch = buffers_[idx].bi.pitches[0];
+  buffers_[idx].prime_fd = buffers_[idx].bi.prime_fds[0];
+  const size_t plane_size = static_cast<size_t>(buffers_[idx].pitch) *
+                            display_height;
+  buffers_[idx].mmap_size = plane_size;
+
+  ScopedGraphicBufferLock buffer_lock(buffers_[idx].gralloc_handle,
+                                      display_width, display_height);
+  if (buffer_lock.Status() != android::OK || buffer_lock.Vaddr() == nullptr) {
+    ALOGE(
+        "EarlyBootAnimation: GraphicBufferMapper lock failed for gralloc "
+        "buffer %zu (err=%d)",
+        idx, buffer_lock.Status());
+    return false;
+  }
+
+  FillOpaqueBlackMargins(buffer_lock.Vaddr(), plane_size, idx, display_width,
+                         display_height, buffers_[idx].bi.format);
+  return true;
+}
+#else
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+bool EarlyBootAnimation::AllocateGrallocBuffer(size_t /*idx*/,
+                                               uint32_t /*display_width*/,
+                                               uint32_t /*display_height*/,
+                                               uint32_t /*drm_format*/) {
+  ALOGE("EarlyBootAnimation: Gralloc allocation is not supported on host");
+  return false;
+}
+#endif
+
+bool EarlyBootAnimation::AllocateDumbBuffer(size_t idx, uint32_t display_width,
+                                            uint32_t display_height,
+                                            uint32_t drm_format) {
+  auto bi_opt = display_->GetPipe()
+                    .device
+                    ->CreateDumbBuffer(display_width, display_height,
+                                       drm_format,
+                                       // NOLINTNEXTLINE(misc-include-cleaner)
+                                       DRM_CLOEXEC | DRM_RDWR);
+  if (!bi_opt) {
+    ALOGE("EarlyBootAnimation: Failed to allocate dumb buffer %zu", idx);
+    return false;
+  }
+
+  buffers_[idx].bi = bi_opt.value();
+  ALOGD(
+      "HWC_DUMB_BUFFER: Allocated dumb buffer %zu (width=%u, height=%u, "
+      "format=%u, pitch=%u, size=%u)",
+      idx, buffers_[idx].bi.width, buffers_[idx].bi.height,
+      buffers_[idx].bi.format, buffers_[idx].bi.pitches[0],
+      buffers_[idx].bi.sizes[0]);
+
+  if (buffers_[idx].bi.prime_fds[0] < 0 || buffers_[idx].bi.sizes[0] == 0) {
+    ALOGE("EarlyBootAnimation: Invalid fd or size for dumb buffer %zu", idx);
+    return false;
+  }
+
+  void* ptr = mmap(nullptr, buffers_[idx].bi.sizes[0],
+                   // NOLINTNEXTLINE(misc-include-cleaner)
+                   PROT_READ | PROT_WRITE, MAP_SHARED,
+                   buffers_[idx].bi.prime_fds[0], 0);
+  if (ptr == MAP_FAILED) {
+    ALOGE("EarlyBootAnimation: Failed to mmap dumb buffer %zu (errno=%d)", idx,
+          errno);
+    return false;
+  }
+
+  buffers_[idx].mmap_addr = ptr;
+  buffers_[idx].mmap_size = buffers_[idx].bi.sizes[0];
+  buffers_[idx].pitch = buffers_[idx].bi.pitches[0];
+  buffers_[idx].prime_fd = buffers_[idx].bi.prime_fds[0];
+  FillOpaqueBlackMargins(ptr, buffers_[idx].bi.sizes[0], idx, display_width,
+                         display_height, buffers_[idx].bi.format);
+
+  auto fb = display_->GetPipe().importer->GetOrCreateFbId(&buffers_[idx].bi);
+  if (!fb) {
+    ALOGE("EarlyBootAnimation: Failed to get FB for dumb buffer %zu", idx);
+    return false;
+  }
+  buffers_[idx].fb_id_handle = fb;
+  return true;
+}
+
+void EarlyBootAnimation::FillOpaqueBlackMargins(void* dst, size_t buffer_size,
+                                                size_t idx,
+                                                uint32_t display_width,
+                                                uint32_t display_height,
+                                                uint32_t drm_format) const {
+  if (dst == nullptr || buffer_size == 0 || idx >= buffers_.size() ||
+      display_width == 0 || display_height == 0) {
+    return;
+  }
+
+  const size_t pitch_bytes = buffers_[idx].pitch;
+  if (pitch_bytes == 0) {
+    return;
+  }
+
+  static constexpr uint32_t kBitsPerByte = 8U;
+  const size_t bytes_per_pixel = BufferInfoGetter::DrmFormatToBpp(drm_format) /
+                                 kBitsPerByte;
+  if (bytes_per_pixel == 0) {
+    return;
+  }
+
+  const uint32_t off_x = std::min(offset_x_, display_width);
+  const uint32_t off_y = std::min(offset_y_, display_height);
+  const uint32_t anim_w = std::min(header_.width, display_width - off_x);
+  const uint32_t anim_h = std::min(header_.height, display_height - off_y);
+  if (anim_w == 0 || anim_h == 0) {
+    FillOpaqueBlack(dst, buffer_size, drm_format);
+    return;
+  }
+
+  auto* base = static_cast<uint8_t*>(dst);
+  auto fill_span = [&](size_t byte_offset, size_t byte_count) {
+    if (byte_count == 0 || byte_offset >= buffer_size) {
+      return;
+    }
+    const size_t clamped_len = std::min(byte_count, buffer_size - byte_offset);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    FillOpaqueBlack(base + byte_offset, clamped_len, drm_format);
+  };
+
+  if (off_y > 0) {
+    fill_span(0, static_cast<size_t>(off_y) * pitch_bytes);
+  }
+
+  const size_t row_limit_bytes = std::min(pitch_bytes,
+                                          static_cast<size_t>(display_width) *
+                                              bytes_per_pixel);
+  const size_t left_bytes = std::min(static_cast<size_t>(off_x) *
+                                         bytes_per_pixel,
+                                     row_limit_bytes);
+  const uint32_t right_x = off_x + anim_w;
+  const size_t right_start_in_row = static_cast<size_t>(right_x) *
+                                    bytes_per_pixel;
+  const size_t right_bytes = (right_x < display_width &&
+                              right_start_in_row < row_limit_bytes)
+                                 ? (row_limit_bytes - right_start_in_row)
+                                 : 0U;
+
+  const uint32_t bottom_y = off_y + anim_h;
+  if (left_bytes > 0 || right_bytes > 0) {
+    for (uint32_t y = off_y; y < bottom_y; ++y) {
+      const size_t row_offset = static_cast<size_t>(y) * pitch_bytes;
+      if (row_offset >= buffer_size) {
+        break;
+      }
+      fill_span(row_offset, left_bytes);
+      fill_span(row_offset + right_start_in_row, right_bytes);
+    }
+  }
+
+  if (bottom_y < display_height) {
+    const uint32_t bottom_rows = display_height - bottom_y;
+    fill_span(static_cast<size_t>(bottom_y) * pitch_bytes,
+              static_cast<size_t>(bottom_rows) * pitch_bytes);
   }
 }
 
@@ -876,55 +1459,19 @@ bool EarlyBootAnimation::AllocateBuffers(
                       .right = static_cast<float>(display_width),
                       .bottom = static_cast<float>(display_height)}};
 
+  const bool use_gralloc = Properties::EarlyBootUseGralloc();
+
   for (size_t i = 0; i < buffers_.size(); ++i) {
-    auto bi_opt = display_->GetPipe()
-                      .device
-                      ->CreateDumbBuffer(display_width, display_height,
-                                         drm_format,
-                                         // NOLINTNEXTLINE(misc-include-cleaner)
-                                         DRM_CLOEXEC | DRM_RDWR);
-    if (!bi_opt) {
-      ALOGE("EarlyBootAnimation: Failed to allocate dumb buffer %zu", i);
+    const bool allocated = use_gralloc
+                               ? AllocateGrallocBuffer(i, display_width,
+                                                       display_height,
+                                                       drm_format)
+                               : AllocateDumbBuffer(i, display_width,
+                                                    display_height, drm_format);
+    if (!allocated) {
       FreeBuffers();
       return false;
     }
-    buffers_[i].bi = bi_opt.value();
-    ALOGD(
-        "HWC_DUMB_BUFFER: Allocated dumb buffer %zu (width=%u, height=%u, "
-        "format=%u, pitch=%u, size=%u)",
-        i, buffers_[i].bi.width, buffers_[i].bi.height, buffers_[i].bi.format,
-        buffers_[i].bi.pitches[0], buffers_[i].bi.sizes[0]);
-
-    if (buffers_[i].bi.prime_fds[0] >= 0 && buffers_[i].bi.sizes[0] > 0) {
-      void* ptr = mmap(nullptr, buffers_[i].bi.sizes[0],
-                       // NOLINTNEXTLINE(misc-include-cleaner)
-                       PROT_READ | PROT_WRITE, MAP_SHARED,
-                       buffers_[i].bi.prime_fds[0], 0);
-      if (ptr != MAP_FAILED) {
-        buffers_[i].mmap_addr = ptr;
-        buffers_[i].mmap_size = buffers_[i].bi.sizes[0];
-        buffers_[i].pitch = buffers_[i].bi.pitches[0];
-        buffers_[i].prime_fd = buffers_[i].bi.prime_fds[0];
-        memset(ptr, 0, buffers_[i].bi.sizes[0]);
-      } else {
-        ALOGE("EarlyBootAnimation: Failed to mmap dumb buffer %zu (errno=%d)",
-              i, errno);
-        FreeBuffers();
-        return false;
-      }
-    } else {
-      ALOGE("EarlyBootAnimation: Invalid fd or size for dumb buffer %zu", i);
-      FreeBuffers();
-      return false;
-    }
-
-    auto fb = display_->GetPipe().importer->GetOrCreateFbId(&buffers_[i].bi);
-    if (!fb) {
-      ALOGE("EarlyBootAnimation: Failed to get FB for dumb buffer %zu", i);
-      FreeBuffers();
-      return false;
-    }
-    buffers_[i].fb_id_handle = fb;
 
     // HDR is not supported by early boot animation; treat all pixel formats
     // (including 10-bpc formats used to avoid 8-bpc gradient banding) as SDR.
@@ -932,14 +1479,44 @@ bool EarlyBootAnimation::AllocateBuffers(
     buffers_[i].hwc_layer->SetLayerProperties({
         .buffer = std::optional<HwcLayer::Buffer>({
             .bi = buffers_[i].bi,
-            .fb = fb,
+            .fb = buffers_[i].fb_id_handle,
             .fence = {},
         }),
         .blend_mode = BufferBlendMode::kNone,
+        .sample_range = BufferSampleRange::kFullRange,
         .colorspace = HwcColorspace::kBt709,
         .transfer_func = TransferFunction::kSrgb,
+        .composition_type = CompositionType::kDevice,
         .display_frame = display_frame,
+        .alpha = kAlphaOpaque,
         .source_crop = source_crop,
+        .z_order = 0,
+    });
+  }
+
+  if (use_gralloc) {
+    if (!display_->CreateLayer(kEarlyAnimLayerId)) {
+      ALOGE("EarlyBootAnimation: Failed to create early animation layer");
+      FreeBuffers();
+      return false;
+    }
+    anim_layer_created_ = true;
+    HwcLayer* anim_layer = display_->get_layer(kEarlyAnimLayerId);
+    if (anim_layer == nullptr) {
+      ALOGE("EarlyBootAnimation: Missing early animation layer after creation");
+      FreeBuffers();
+      return false;
+    }
+    anim_layer->SetLayerProperties({
+        .blend_mode = BufferBlendMode::kNone,
+        .sample_range = BufferSampleRange::kFullRange,
+        .colorspace = HwcColorspace::kBt709,
+        .transfer_func = TransferFunction::kSrgb,
+        .composition_type = CompositionType::kDevice,
+        .display_frame = display_frame,
+        .alpha = kAlphaOpaque,
+        .source_crop = source_crop,
+        .z_order = 0,
     });
   }
   return true;
@@ -1008,19 +1585,57 @@ ConfigId EarlyBootAnimation::SelectBestConfig(
   return current->id;
 }
 
-void EarlyBootAnimation::FreeBuffers() {
-  for (auto& buffer : buffers_) {
-    if (buffer.hwc_layer) {
-      buffer.hwc_layer.reset();
+void EarlyBootAnimation::FreeBuffers(bool defer_front_buffer,
+                                     bool display_accessible) {
+  // Caller must hold GetMainLock() and GetMutableDisplay() when display_ is
+  // shared across threads.
+  if (anim_layer_created_) {
+    if (display_accessible && display_ != nullptr) {
+      display_->DestroyLayer(kEarlyAnimLayerId);
     }
+    anim_layer_created_ = false;
+  }
+  const std::optional<size_t> active_front_idx = front_buffer_idx_;
+  front_buffer_idx_.reset();
+  for (size_t i = 0; i < buffers_.size(); ++i) {
+    auto& buffer = buffers_[i];
+    buffer.hwc_layer.reset();
     if (buffer.mmap_addr != nullptr && buffer.mmap_addr != MAP_FAILED) {
       munmap(buffer.mmap_addr, buffer.mmap_size);
       buffer.mmap_addr = nullptr;
     }
+    buffer.mmap_size = 0;
+    buffer.pitch = 0;
+    buffer.prime_fd = -1;
+#ifdef __BIONIC__
+    if (display_accessible && defer_front_buffer && active_front_idx == i &&
+        buffer.gralloc_handle != nullptr && display_ != nullptr) {
+      auto cleanup = std::make_shared<
+          DeferredGrallocBufferCleanup>(std::move(buffer.bi),
+                                        std::move(buffer.fb_id_handle),
+                                        std::exchange(buffer.gralloc_handle,
+                                                      nullptr));
+      buffer.bi = {};
+      buffer.release_fence.reset();
+      display_->SetDeferredBootAnimCleanup(std::move(cleanup));
+      continue;
+    }
+#else
+    (void)defer_front_buffer;
+    (void)active_front_idx;
+#endif
+    WaitForFence(buffer.release_fence, "free buffer release fence");
+    buffer.release_fence.reset();
     buffer.fb_id_handle.reset();
     buffer.bi = {};
-    buffer.prime_fd = -1;
+#ifdef __BIONIC__
+    if (buffer.gralloc_handle != nullptr) {
+      android::GraphicBufferAllocator::get().free(buffer.gralloc_handle);
+      buffer.gralloc_handle = nullptr;
+    }
+#endif
   }
+  gralloc_buffer_cache_.reset();
 }
 
 }  // namespace android::drm_hwcomposer

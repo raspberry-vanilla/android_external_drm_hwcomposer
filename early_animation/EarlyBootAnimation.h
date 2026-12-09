@@ -22,13 +22,19 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <cutils/native_handle.h>
+
 #include "bufferinfo/BufferInfo.h"
+#include "bufferinfo/GrallocBufferCache.h"
+#include "compositor/LayerData.h"
 #include "drm/DrmFbImporter.h"
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
@@ -37,13 +43,17 @@
 namespace android::drm_hwcomposer {
 
 class HwcDisplay;
+class DrmHwc;
 
 class EarlyBootAnimation {
   friend class EarlyBootAnimationTest;
 
  public:
+  static constexpr ILayerId
+      kEarlyAnimLayerId = std::numeric_limits<ILayerId>::max();
+
   [[nodiscard]] static std::unique_ptr<EarlyBootAnimation> CreateInstance(
-      HwcDisplay* display);
+      HwcDisplay* display, DrmHwc* hwc = nullptr);
   ~EarlyBootAnimation();
 
   EarlyBootAnimation(const EarlyBootAnimation&) = delete;
@@ -56,7 +66,7 @@ class EarlyBootAnimation {
   void WaitForCompletion();
 
  private:
-  explicit EarlyBootAnimation(HwcDisplay* display);
+  explicit EarlyBootAnimation(HwcDisplay* display, DrmHwc* hwc = nullptr);
   [[nodiscard]] bool Init();
   enum class AnimationState {
     // Animation is completely inactive or terminated. The worker thread has
@@ -117,16 +127,32 @@ class EarlyBootAnimation {
   // to kCompleted.
   void Loop(UniqueFd fd);
 
-  // Allocates double-buffered DRM dumb buffers, memory-maps them (mmap_addr),
-  // imports DRM framebuffers (fb_id_handle), initializes scanout HwcLayers, and
-  // calculates centering offsets (offset_x_, offset_y_).
+  // Allocates double-buffered scanout buffers (Gralloc or DRM dumb buffers),
+  // pre-fills any letterbox/pillarbox margins with opaque black, initializes
+  // scanout HwcLayers, and calculates centering offsets (offset_x_, offset_y_).
   // Returns true on success
   [[nodiscard]] bool AllocateBuffers(uint32_t format,
                                      const HwcDisplayConfig* current_config);
+  [[nodiscard]] bool AllocateGrallocBuffer(size_t idx, uint32_t display_width,
+                                           uint32_t display_height,
+                                           uint32_t drm_format);
+  [[nodiscard]] bool AllocateDumbBuffer(size_t idx, uint32_t display_width,
+                                        uint32_t display_height,
+                                        uint32_t drm_format);
+  // Pre-fills only the letterbox/pillarbox margins outside the centered
+  // (offset_x_, offset_y_, header_.width, header_.height) region with opaque
+  // black, avoiding redundant CPU writes to pixels that frames overwrite.
+  void FillOpaqueBlackMargins(void* dst, size_t buffer_size, size_t idx,
+                              uint32_t display_width, uint32_t display_height,
+                              uint32_t drm_format) const;
 
   // Unmaps mmap_addr, closes prime_fd, destroys dumb buffers, and resets buffer
-  // state.
-  void FreeBuffers();
+  // state. When |defer_front_buffer| is true and an active Gralloc front buffer
+  // is currently scanning out on |display_|, its handle/BufferInfo cleanup is
+  // handed to |display_| so it stays alive until SurfaceFlinger's replacement
+  // frame retires.
+  void FreeBuffers(bool defer_front_buffer = false,
+                   bool display_accessible = true);
 
   // Reads and validates the 32-byte header into header_, determines compressed_
   // mode from magic, and initializes frame_data_offset_ to point past the
@@ -152,7 +178,9 @@ class EarlyBootAnimation {
       int back_idx, uint32_t bytes_per_pixel,
       std::vector<uint8_t>& out_decompressed_buf,
       bool wait_for_recycle = false);
-  [[nodiscard]] bool PresentFrame(int back_idx, uint32_t frame_count) const;
+  [[nodiscard]] bool PresentFrame(int back_idx, uint32_t frame_count);
+  [[nodiscard]] bool ValidateAndPresentFrame(int back_idx,
+                                             uint32_t frame_count);
   void WaitForLastFrame() const;
   void SetAnimationState(AnimationState state);
 
@@ -160,6 +188,11 @@ class EarlyBootAnimation {
   // guaranteed valid for the animation lifetime because the animation is
   // destroyed prior to display deinit.
   HwcDisplay* const display_;
+
+  // Non-owning pointer to DrmHwc for synchronizing HwcDisplay operations via
+  // GetMainLock() followed by GetMutableDisplay(). May be null in standalone
+  // unit tests.
+  DrmHwc* const hwc_;
 
   std::thread thread_;
   std::atomic<AnimationState> state_{AnimationState::kStopped};
@@ -169,16 +202,21 @@ class EarlyBootAnimation {
 
   struct BootAnimBuffer {
     BufferInfo bi;
-    std::shared_ptr<DrmFbIdHandle> fb_id_handle;
+    std::shared_ptr<IDrmFbIdHandle> fb_id_handle;
+    SharedFd release_fence;
     void* mmap_addr = nullptr;
     size_t mmap_size = 0;
     uint32_t pitch = 0;
     int prime_fd = -1;
+    buffer_handle_t gralloc_handle = nullptr;
     std::unique_ptr<HwcLayer> hwc_layer;
   };
 
   static constexpr size_t kNumBuffers = 2;
   std::array<BootAnimBuffer, kNumBuffers> buffers_{};
+  std::optional<GrallocBufferCache> gralloc_buffer_cache_;
+  std::optional<size_t> front_buffer_idx_;
+  bool anim_layer_created_ = false;
   AnimationHeader header_{};
   std::vector<uint32_t> frame_sizes_;
   std::vector<uint64_t> frame_offsets_;

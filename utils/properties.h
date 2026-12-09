@@ -113,6 +113,15 @@ class Properties {
   static auto EarlyBootAnimationBrightnessNits() -> int;
 
   /**
+   * Determines whether the early boot animation uses Gralloc allocation
+   * and ValidateAndPresent composition via
+   * vendor.hwc.drm.early_boot_use_gralloc.
+   *
+   * Default: false.
+   */
+  static auto EarlyBootUseGralloc() -> bool;
+
+  /**
    * Whether the standalone boot animation has completed. Does not refer to
    * early boot animation.
    */

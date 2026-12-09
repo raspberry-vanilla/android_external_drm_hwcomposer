@@ -21,6 +21,7 @@
 #include <cutils/trace.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
+#include <sync/sync.h>
 #include <ui/ColorSpace.h>
 #include <utils/Trace.h>
 #include <xf86drmMode.h>
@@ -67,6 +68,7 @@
 #include "drm/DrmHwc.h"
 #include "drm/DrmPlane.h"
 #include "drm/VSyncWorker.h"
+#include "early_animation/EarlyBootAnimation.h"
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
 #include "hwc/HwcWriteback.h"
@@ -200,6 +202,34 @@ void HwcDisplay::UpdateColorTransformMatrix() {
 HwcDisplay::~HwcDisplay() {
   Deinit();
 };
+
+void HwcDisplay::SetDeferredBootAnimCleanup(std::shared_ptr<void> cleanup) {
+  deferred_boot_anim_cleanup_ = std::move(cleanup);
+  deferred_boot_anim_retire_fence_.reset();
+  await_boot_anim_replacement_commit_ = deferred_boot_anim_cleanup_ != nullptr;
+}
+
+void HwcDisplay::ClearDeferredBootAnimCleanup() {
+  deferred_boot_anim_retire_fence_.reset();
+  deferred_boot_anim_cleanup_.reset();
+  await_boot_anim_replacement_commit_ = false;
+}
+
+void HwcDisplay::WaitAndClearDeferredBootAnimCleanup() {
+  if (deferred_boot_anim_retire_fence_ &&
+      *deferred_boot_anim_retire_fence_ >= 0) {
+    constexpr int kFenceTimeoutMs = 500;
+    const int err = sync_wait(*deferred_boot_anim_retire_fence_,
+                              kFenceTimeoutMs);
+    if (err != 0) {
+      ALOGE(
+          "HwcDisplay: sync_wait on boot anim retire fence (fd=%i) failed: "
+          "%i (errno: %i)",
+          *deferred_boot_anim_retire_fence_, err, errno);
+    }
+  }
+  ClearDeferredBootAnimCleanup();
+}
 
 auto HwcDisplay::GetConfig(ConfigId config_id) const
     -> const HwcDisplayConfig * {
@@ -680,6 +710,10 @@ auto HwcDisplay::PresentStagedComposition(
   // WaitForPresenttime(), otherwise  can lead to a situation where hwc sleeps
   // for up to 1.25 vsync period and blocks viable presents in SurfaceFlinger.
   GetPipe().atomic_state_manager->WaitLastFrame();
+  if (!await_boot_anim_replacement_commit_ &&
+      deferred_boot_anim_cleanup_ != nullptr) {
+    WaitAndClearDeferredBootAnimCleanup();
+  }
 
   uint32_t vperiod_ns = GetCurrentVsyncPeriodNs();
   if (desired_present_time && vperiod_ns != 0) {
@@ -771,6 +805,11 @@ auto HwcDisplay::PresentStagedComposition(
   attributes.present_failed = false;
   attributes.present_error_code = 0;
   comp_stats_[attributes] += stats;
+
+  if (await_boot_anim_replacement_commit_) {
+    await_boot_anim_replacement_commit_ = false;
+    deferred_boot_anim_retire_fence_ = out_present_fence;
+  }
 
   // Reset the hdr output metadata blobs so we don't apply it repeatedly.
   hdr_metadata_.reset();
@@ -1081,6 +1120,10 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
       defer_commits_until_power_on_ = true;
       last_presented_composition_.Reset();
       writeback_.reset();
+      if (deferred_boot_anim_cleanup_ != nullptr) {
+        GetPipe().atomic_state_manager->WaitLastFrame();
+        WaitAndClearDeferredBootAnimCleanup();
+      }
       return HwcDisplay::Error::kNone;
     }
   }
@@ -1139,6 +1182,10 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
     defer_commits_until_power_on_ = true;
     last_presented_composition_.Reset();
     writeback_.reset();
+    if (deferred_boot_anim_cleanup_ != nullptr) {
+      GetPipe().atomic_state_manager->WaitLastFrame();
+      WaitAndClearDeferredBootAnimCleanup();
+    }
   }
   return HwcDisplay::Error::kNone;
 }
@@ -1226,6 +1273,7 @@ void HwcDisplay::Deinit() {
     backlight_controller_.reset();
     last_presented_composition_.Reset();
   }
+  ClearDeferredBootAnimCleanup();
   edid_wrapper_.reset();
   link_recovery_modeset_required_ = false;
   defer_commits_until_power_on_ = false;
@@ -1258,8 +1306,21 @@ ColorMode HwcDisplay::GetDefaultColorMode() const {
 }
 
 void HwcDisplay::ResetClientState(bool reset_hdcp) {
+  const bool boot_anim_active_on_display = handle_ == kPrimaryDisplay &&
+                                           hwc_ != nullptr &&
+                                           hwc_->IsEarlyBootAnimationActive();
   if (!layers_.empty()) {
-    layers_.clear();
+    if (boot_anim_active_on_display) {
+      for (auto it = layers_.begin(); it != layers_.end();) {
+        if (it->first != EarlyBootAnimation::kEarlyAnimLayerId) {
+          it = layers_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    } else {
+      layers_.clear();
+    }
   }
   frontend_private_data_.reset();
 
@@ -1303,9 +1364,6 @@ void HwcDisplay::ResetClientState(bool reset_hdcp) {
     SetColorMode(default_color_mode, ui::RenderIntent::COLORIMETRIC);
   }
 
-  const bool boot_anim_active_on_display = handle_ == kPrimaryDisplay &&
-                                           hwc_ != nullptr &&
-                                           hwc_->IsEarlyBootAnimationActive();
   if (!boot_anim_active_on_display) {
     brightness_ = kBrightnessUnset;
     brightness_nits_.reset();

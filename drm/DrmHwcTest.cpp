@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -295,6 +296,21 @@ struct DrmHwcTest : public ::testing::Test {
 
   void DeInitResManForTest() {
     hwc.GetResMan().DeInit();
+  }
+
+  bool AreMainAndDisplaysLocksHeld() {
+    bool main_held = false;
+    bool displays_held = false;
+    std::thread probe([this, &main_held, &displays_held]() {
+      const std::unique_lock<std::mutex>
+          main_lock(hwc.GetResMan().GetMainLock(), std::try_to_lock);
+      main_held = !main_lock.owns_lock();
+      const std::shared_lock<std::shared_mutex>
+          displays_lock(hwc.displays_mutex_, std::try_to_lock);
+      displays_held = !displays_lock.owns_lock();
+    });
+    probe.join();
+    return main_held && displays_held;
   }
 
   static void SetDeviceFactoryHook(
@@ -2625,6 +2641,97 @@ TEST_F(DrmHwcTest,
   wait_mgr_ptr->SetOnWaitHook(nullptr);
 
   EXPECT_EQ(commits_at_final_wait, kNumTestFrames);
+  sink->ClearHistory();
+}
+
+TEST_F(DrmHwcTest,
+       EarlyBootAnimationLocksMainAndDisplaysMutexInStartPresentStop) {
+  constexpr uint32_t kNumTestFrames = 3;
+  constexpr size_t kExpectedCommitHooks = kNumTestFrames + 1U;
+  TemporaryFile tf;
+  WriteValidRawAnimationFile(tf.fd, kNumTestFrames, /*fps=*/kTestRefresh60Hz);
+
+  const ScopedTestProperty
+      disable_on_bind_prop("vendor.hwc.drm.bootanim.enable", "0");
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  const ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  // Provide 60Hz preferred and 120Hz candidate so Start() switches configs
+  // under both locks before PresentFrame() runs.
+  auto primary_pipe = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFakeDefaultModeWidth, kFakeDefaultModeHeight,
+                         kTestRefresh60Hz, DRM_MODE_TYPE_PREFERRED, "1080p60"),
+       CreateFakeDrmMode(kFakeDefaultModeWidth, kFakeDefaultModeHeight,
+                         kTestRefresh120Hz, 0, "1080p120")},
+      /*is_external=*/false);
+  ASSERT_NE(primary_pipe, nullptr);
+
+  auto wait_mgr = std::make_unique<CountingWaitStateManager>(
+      primary_pipe.get());
+  auto* wait_mgr_ptr = wait_mgr.get();
+  primary_pipe->atomic_state_manager = std::move(wait_mgr);
+
+  EXPECT_TRUE(hwc.BindDisplay(primary_pipe));
+  hwc.FinalizeDisplayBinding();
+
+  HwcDisplay* primary_display = nullptr;
+  {
+    auto get_display_result = hwc.GetMutableDisplay(kPrimaryDisplay);
+    ASSERT_TRUE(get_display_result);
+    if (get_display_result) {
+      primary_display = &get_display_result->Get();
+    }
+  }
+  ASSERT_NE(primary_display, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetDriveStateManager(false);
+  sink->ClearHistory();
+
+  size_t commit_hook_calls = 0;
+  std::atomic<size_t> commits_with_both_locks_held{0};
+  sink->SetExecuteCommitHook(
+      [&](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+              commit_args) {
+        std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>> results;
+        results.reserve(commit_args.size());
+        for (const auto& [manager, _] : commit_args) {
+          results.emplace_back(manager, AtomicCommitResult{});
+        }
+        ++commit_hook_calls;
+        if (AreMainAndDisplaysLocksHeld()) {
+          ++commits_with_both_locks_held;
+        }
+        return CommitStatusOr<
+            std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+            results);
+      });
+
+  const ScopedTestProperty enable_prop("vendor.hwc.drm.bootanim.enable", "1");
+  auto anim = EarlyBootAnimation::CreateInstance(primary_display, &hwc);
+  ASSERT_NE(anim, nullptr);
+
+  ASSERT_TRUE(anim->Start());
+  anim->WaitForCompletion();
+
+  std::atomic<size_t> stop_waits{0};
+  std::atomic<size_t> stop_waits_with_both_locks_held{0};
+  wait_mgr_ptr->SetOnWaitHook([&]() {
+    ++stop_waits;
+    if (AreMainAndDisplaysLocksHeld()) {
+      ++stop_waits_with_both_locks_held;
+    }
+  });
+  anim->Stop();
+
+  wait_mgr_ptr->SetOnWaitHook(nullptr);
+  sink->SetExecuteCommitHook(nullptr);
+
+  EXPECT_EQ(commit_hook_calls, kExpectedCommitHooks);
+  EXPECT_EQ(commits_with_both_locks_held.load(), kExpectedCommitHooks);
+  EXPECT_EQ(stop_waits.load(), 1U);
+  EXPECT_EQ(stop_waits_with_both_locks_held.load(), 1U);
   sink->ClearHistory();
 }
 
