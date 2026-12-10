@@ -19,12 +19,21 @@
 #include <optional>
 #include <string>
 
+#include "utils/fd.h"
+
 namespace android::drm_hwcomposer {
 
 class BacklightController {
  public:
   static auto HlgOetf(float linear) -> float;
-  virtual bool SetBrightness(std::optional<float> brightness) = 0;
+  // Applies brightness (or powers off the backlight when std::nullopt).
+  // Implementations may apply updates asynchronously and, when present_fence
+  // is valid, wait for it to signal before updating hardware.
+  bool SetBrightness(std::optional<float> brightness) {
+    return SetBrightness(brightness, {});
+  }
+  virtual bool SetBrightness(std::optional<float> brightness,
+                             SharedFd present_fence) = 0;
   virtual auto GetName() const -> std::string = 0;
   virtual ~BacklightController() = default;
 

@@ -14,26 +14,34 @@
  * limitations under the License.
  */
 
+#define ATRACE_TAG ATRACE_TAG_GRAPHICS
+
 #include "SysfsBacklightController.h"
 
 #include <android-base/file.h>
 #include <android-base/parseint.h>
 #include <android-base/strings.h>
+#include <android-base/thread_annotations.h>
+#include <cutils/trace.h>
 #include <dirent.h>
 #include <linux/fb.h>
+#include <sync/sync.h>
+#include <utils/Trace.h>
 
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <utility>
 
-#include "utils/BacklightController.h"
 #include "utils/BacklightFileInterface.h"
+#include "utils/fd.h"
 #include "utils/log.h"
 
 // NOLINTNEXTLINE(cert-err58-cpp,warnings-as-errors)
@@ -77,10 +85,13 @@ auto SysfsBacklightController::EnumerateBacklights() -> std::set<std::string> {
 }
 
 auto SysfsBacklightController::CreateInstanceFromName(
-    const std::string &name, std::unique_ptr<BacklightFileInterface> file_intf)
-    -> std::unique_ptr<BacklightController> {
+    const std::string &name, std::unique_ptr<BacklightFileInterface> file_intf,
+    FenceWaitFn fence_wait) -> std::unique_ptr<SysfsBacklightController> {
   if (!file_intf) {
     file_intf = std::make_unique<FsBacklightFileInterface>();
+  }
+  if (!fence_wait) {
+    fence_wait = sync_wait;
   }
 
   std::ostringstream path;
@@ -150,14 +161,110 @@ auto SysfsBacklightController::CreateInstanceFromName(
         powered ? "yes" : "no", max,
         hw_handles_encoding ? "hw" : "hal applies");
 
-  return std::unique_ptr<BacklightController>(
+  return std::unique_ptr<SysfsBacklightController>(
       new SysfsBacklightController(name, path.str(), powered,
                                    static_cast<float>(max), hw_handles_encoding,
-                                   std::move(file_intf)));
+                                   std::move(file_intf),
+                                   std::move(fence_wait)));
 }
 
-auto SysfsBacklightController::SetBrightness(std::optional<float> brightness)
-    -> bool {
+SysfsBacklightController::~SysfsBacklightController() {
+  {
+    std::scoped_lock lock(mutex_);
+    stop_ = true;
+  }
+  cv_.notify_one();
+  if (worker_thread_.joinable()) {
+    worker_thread_.join();
+  }
+}
+
+auto SysfsBacklightController::SetBrightness(std::optional<float> brightness,
+                                             SharedFd present_fence) -> bool {
+  if (brightness.has_value() &&
+      (std::isnan(*brightness) || *brightness < kMin || *brightness > kMax)) {
+    ALOGE("Brightness value %f is out of range [%f, %f]", *brightness, kMin,
+          kMax);
+    return false;
+  }
+
+  {
+    std::scoped_lock lock(mutex_);
+    pending_request_ = PendingRequest{
+        .brightness = brightness,
+        .present_fence = std::move(present_fence),
+    };
+  }
+  cv_.notify_one();
+  return true;
+}
+
+void SysfsBacklightController::Flush() {
+  std::unique_lock lock(mutex_);
+  ::android::base::ScopedLockAssertion lock_assertion(mutex_);
+  idle_cv_.wait(lock, [this]() {
+    ::android::base::ScopedLockAssertion wait_lock_assertion(mutex_);
+    return !pending_request_.has_value() && !worker_busy_;
+  });
+}
+
+void SysfsBacklightController::WorkerLoop() {
+  while (true) {
+    PendingRequest req;
+    {
+      std::unique_lock lock(mutex_);
+      ::android::base::ScopedLockAssertion lock_assertion(mutex_);
+      cv_.wait(lock, [this]() {
+        ::android::base::ScopedLockAssertion wait_lock_assertion(mutex_);
+        return pending_request_.has_value() || stop_;
+      });
+      if (stop_) {
+        return;
+      }
+      if (!pending_request_.has_value()) {
+        continue;
+      }
+
+      req = std::move(*pending_request_);
+      pending_request_.reset();
+      worker_busy_ = true;
+    }
+
+    bool superseded = false;
+    if (req.present_fence && *req.present_fence >= 0) {
+      // NOLINTNEXTLINE(misc-const-correctness)
+      ATRACE_NAME("WaitForBacklightPresentFence");
+      constexpr int kPresentFenceTimeoutMs = 100;
+      const int err = fence_wait_(*req.present_fence, kPresentFenceTimeoutMs);
+      if (err != 0) {
+        ALOGW("Backlight present fence sync_wait(fd=%d) failed: %d (errno=%d)",
+              *req.present_fence, err, errno);
+      }
+
+      std::scoped_lock pending_lock(mutex_);
+      // A newer brightness request arrived or shutdown started while waiting
+      // on the fence; skip writing this stale value.
+      superseded = stop_ || pending_request_.has_value();
+    }
+
+    if (!superseded) {
+      ApplyBrightness(req.brightness);
+    }
+
+    {
+      std::scoped_lock lock(mutex_);
+      worker_busy_ = false;
+      if (!pending_request_.has_value()) {
+        idle_cv_.notify_all();
+      }
+    }
+  }
+}
+
+void SysfsBacklightController::ApplyBrightness(
+    std::optional<float> brightness) {
+  // NOLINTNEXTLINE(misc-const-correctness)
+  ATRACE_NAME("WriteSysfsBacklight");
   std::string power_path(sysfs_path_);
   power_path += "bl_power";
 
@@ -170,12 +277,7 @@ auto SysfsBacklightController::SetBrightness(std::optional<float> brightness)
               errno);
       }
     }
-    return true;
-  }
-
-  if (*brightness < kMin || *brightness > kMax) {
-    ALOGE("Brightness value %f is out of range [0, 1]", *brightness);
-    return false;
+    return;
   }
 
   if (!powered_) {
@@ -198,9 +300,7 @@ auto SysfsBacklightController::SetBrightness(std::optional<float> brightness)
                                      brightness_path)) {
     ALOGE("Failed to set brightness to %d at %s (%d)", normalized,
           brightness_path.c_str(), errno);
-    return false;
   }
-  return true;
 }
 
 }  // namespace android::drm_hwcomposer

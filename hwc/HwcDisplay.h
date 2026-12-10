@@ -248,7 +248,12 @@ class HwcDisplay : public ICompositorDisplay {
     return backlight_controller_ != nullptr;
   }
 
-  auto SetBrightness(float brightness) -> bool;
+  void SetBacklightControllerForTesting(
+      std::unique_ptr<BacklightController> controller) {
+    backlight_controller_ = std::move(controller);
+  }
+
+  auto SetBrightness(float brightness, bool defer_backlight = false) -> bool;
   void SetBrightnessNits(float brightness_nits);
   auto GetMaxLuminance() const -> float;
 
@@ -498,6 +503,7 @@ class HwcDisplay : public ICompositorDisplay {
   void SetHdrOutputMetadata(const android::ColorSpace &color_gamut,
                             TransferFunction transfer_function);
   void SetOutputType(OutputType hdr_output_type);
+  void FlushPendingBacklight(SharedFd present_fence = {});
 
   auto GetEdid() const -> const EdidWrapperUnique & {
     return edid_wrapper_;
@@ -561,6 +567,7 @@ class HwcDisplay : public ICompositorDisplay {
   int32_t min_bpc_{};
   std::shared_ptr<hdr_output_metadata> hdr_metadata_;
   float brightness_ = kBrightnessUnset;
+  std::optional<float> pending_backlight_brightness_;
   std::optional<float> brightness_nits_;
   float hdr_headroom_{};
 

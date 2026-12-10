@@ -696,6 +696,7 @@ auto HwcDisplay::PresentStagedComposition(
   // rendered directly into the client target.
   if (layers_.empty() && !client_layer_.IsLayerUsableAsDevice()) {
     ALOGV("No layers to present.");
+    FlushPendingBacklight();
     return true;
   }
 
@@ -1148,6 +1149,7 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
         vsync_worker_->SetVsyncTimestampTracking(false);
       }
       defer_commits_until_power_on_ = true;
+      pending_backlight_brightness_.reset();
       last_presented_composition_.Reset();
       writeback_.reset();
       if (deferred_boot_anim_cleanup_ != nullptr) {
@@ -1210,6 +1212,7 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
     }
     requires_reprobe_on_power_on_ = true;
     defer_commits_until_power_on_ = true;
+    pending_backlight_brightness_.reset();
     last_presented_composition_.Reset();
     writeback_.reset();
     if (deferred_boot_anim_cleanup_ != nullptr) {
@@ -1300,6 +1303,7 @@ void HwcDisplay::Deinit() {
     writeback_.reset();
     flatcon_.reset();
     hdcpcon_.reset();
+    pending_backlight_brightness_.reset();
     backlight_controller_.reset();
     last_presented_composition_.Reset();
   }
@@ -1396,6 +1400,7 @@ void HwcDisplay::ResetClientState(bool reset_hdcp) {
 
   if (!boot_anim_active_on_display) {
     brightness_ = kBrightnessUnset;
+    pending_backlight_brightness_.reset();
     brightness_nits_.reset();
     if (!IsInHeadlessMode()) {
       if (const auto *config = GetLastRequestedConfig(); config != nullptr) {
@@ -2407,7 +2412,21 @@ CommitStatus HwcDisplay::CommitStagedComposition(SharedFd &out_present_fence) {
 
   out_present_fence = result->present_fence;
   ApplyCommitChanges(*a_args);
+  FlushPendingBacklight(out_present_fence);
   return CommitStatus::Success();
+}
+
+void HwcDisplay::FlushPendingBacklight(SharedFd present_fence) {
+  if (!pending_backlight_brightness_.has_value()) {
+    return;
+  }
+  if (HasBacklight()) {
+    // Pass present_fence so BacklightController implementations can wait
+    // for frame presentation before updating hardware.
+    backlight_controller_->SetBrightness(pending_backlight_brightness_,
+                                         std::move(present_fence));
+  }
+  pending_backlight_brightness_.reset();
 }
 
 void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args) {
@@ -2962,7 +2981,7 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
                         config->mode.GetRawMode().vdisplay);
 }
 
-auto HwcDisplay::SetBrightness(float brightness) -> bool {
+auto HwcDisplay::SetBrightness(float brightness, bool defer_backlight) -> bool {
   if (std::isnan(brightness) || brightness > kMaxBrightness ||
       (brightness < kMinBrightness && !FloatEquals(brightness, -1.0F))) {
     return false;
@@ -2972,9 +2991,15 @@ auto HwcDisplay::SetBrightness(float brightness) -> bool {
       GetPipe().connector->Get()->IsInternal()) {
     const float scaled_brightness = ColorUtil::ScaleBrightnessIfNeeded(
         brightness);
-    if (HasBacklight() &&
-        !backlight_controller_->SetBrightness(scaled_brightness)) {
-      return false;
+    if (HasBacklight()) {
+      if (defer_backlight) {
+        pending_backlight_brightness_ = scaled_brightness;
+      } else {
+        pending_backlight_brightness_.reset();
+        if (!backlight_controller_->SetBrightness(scaled_brightness)) {
+          return false;
+        }
+      }
     }
     brightness_ = scaled_brightness;
     return true;
@@ -2982,8 +3007,11 @@ auto HwcDisplay::SetBrightness(float brightness) -> bool {
 
   // -1.0F indicates turning the backlight off per HAL API.
   // Set to 0 so downstream color and gamma pipelines scale to 0 (black).
-  if (HasBacklight() && !backlight_controller_->SetBrightness(std::nullopt)) {
-    return false;
+  if (HasBacklight()) {
+    pending_backlight_brightness_.reset();
+    if (!backlight_controller_->SetBrightness(std::nullopt)) {
+      return false;
+    }
   }
   brightness_ = 0.0F;
   return true;

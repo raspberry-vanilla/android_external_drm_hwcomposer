@@ -578,13 +578,14 @@ void DispatchLayerCommand(HwcDisplay& display, const LayerCommand& command,
 
 void ExecuteSetDisplayBrightness(HwcDisplay& display,
                                  const DisplayBrightness& brightness,
+                                 bool defer_backlight,
                                  CommandResultWriter& cmd_result_writer) {
   if (!display.HasBacklight()) {
     cmd_result_writer.AddError(hwc3::Error::kUnsupported);
     return;
   }
 
-  if (!display.SetBrightness(brightness.brightness)) {
+  if (!display.SetBrightness(brightness.brightness, defer_backlight)) {
     cmd_result_writer.AddError(hwc3::Error::kBadParameter);
   }
 
@@ -783,8 +784,11 @@ void ExecuteDisplayCommand(DrmHwcThree& hwc, const DisplayCommand& command,
     return;
   }
 
+  const bool defer_backlight = command.validateDisplay ||
+                               command.presentDisplay ||
+                               command.presentOrValidateDisplay;
   if (command.brightness) {
-    ExecuteSetDisplayBrightness(display, *command.brightness,
+    ExecuteSetDisplayBrightness(display, *command.brightness, defer_backlight,
                                 cmd_result_writer);
   }
   if (command.clientTarget) {

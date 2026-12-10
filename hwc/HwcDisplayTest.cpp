@@ -66,6 +66,7 @@
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
 #include "hwc/HwcWriteback.h"  // IWYU pragma: keep
+#include "utils/BacklightController.h"
 #include "utils/ColorUtil.h"
 #include "utils/TestUtils.h"
 #include "utils/fd.h"
@@ -7034,6 +7035,139 @@ TEST_F(HwcDisplayTest, ResetClientStatePreservesEarlyBootAnimationLayer) {
     EXPECT_EQ(primary.get_layer(EarlyBootAnimation::kEarlyAnimLayerId),
               nullptr);
   }
+}
+
+TEST_F(HwcDisplayTest,
+       DeferredBrightnessCommitsWithPresentFenceAndClearsOnPowerOff) {
+  class SpyBacklightController : public BacklightController {
+   public:
+    struct Call {
+      std::optional<float> brightness;
+      SharedFd present_fence;
+    };
+
+    explicit SpyBacklightController(std::shared_ptr<std::vector<Call>> calls)
+        : calls_(std::move(calls)) {
+    }
+
+    bool SetBrightness(std::optional<float> brightness,
+                       SharedFd present_fence) override {
+      calls_->push_back(Call{
+          .brightness = brightness,
+          .present_fence = std::move(present_fence),
+      });
+      return true;
+    }
+
+    std::string GetName() const override {
+      return "spy-backlight";
+    }
+
+   private:
+    std::shared_ptr<std::vector<Call>> calls_;
+  };
+
+  auto pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "1080p60")},
+      /*is_external=*/false);
+  ASSERT_NE(pipeline, nullptr);
+  auto spy_asm = std::make_unique<SpyAtomicStateManager>(pipeline.get());
+  SpyAtomicStateManager* spy_asm_ptr = spy_asm.get();
+  pipeline->atomic_state_manager = std::move(spy_asm);
+
+  HwcDisplay display(kPrimaryDisplay, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(pipeline));
+  auto calls = std::make_shared<std::vector<SpyBacklightController::Call>>();
+  display.SetBacklightControllerForTesting(
+      std::make_unique<SpyBacklightController>(calls));
+
+  StageSingleDeviceLayer(display);
+
+  // 1. Deferred brightness updates AtomicCommitArgs for Validate immediately,
+  // but defers BacklightController::SetBrightness until
+  // PresentStagedComposition and passes the commit's present_fence.
+  EXPECT_TRUE(display.SetBrightness(kHalfBrightness, /*defer_backlight=*/true));
+  EXPECT_TRUE(calls->empty());
+
+  (void)display.ValidateStagedComposition();
+  EXPECT_TRUE(calls->empty());
+  display.AcceptValidatedComposition();
+
+  TemporaryFile fence_tf;
+  const SharedFd expected_fence = MakeSharedFd(fence_tf.release());
+  spy_asm_ptr->SetNextPresentFence(expected_fence);
+
+  SharedFd out_present_fence;
+  std::vector<HwcDisplay::ReleaseFence> release_fences;
+  EXPECT_TRUE(display.PresentStagedComposition(std::nullopt, out_present_fence,
+                                               release_fences));
+  ASSERT_EQ(calls->size(), 1U);
+  const auto& call = calls->back();
+  ASSERT_TRUE(call.brightness.has_value());
+  if (!call.brightness.has_value()) {
+    return;
+  }
+  EXPECT_FLOAT_EQ(*call.brightness, kHalfBrightness);
+  EXPECT_EQ(call.present_fence, expected_fence);
+
+  // 2. Power-off clears any pending deferred brightness so a subsequent frame
+  // after re-enabling does not apply a stale value.
+  calls->clear();
+  EXPECT_TRUE(display.SetBrightness(1.0F, /*defer_backlight=*/true));
+  EXPECT_TRUE(calls->empty());
+  EXPECT_EQ(display.SetPowerMode(PowerMode::kOff), HwcDisplay::Error::kNone);
+  EXPECT_EQ(display.SetPowerMode(PowerMode::kOn), HwcDisplay::Error::kNone);
+  ValidateAcceptAndPresent(display);
+  EXPECT_TRUE(calls->empty());
+
+  // 3. A standalone non-deferred update applies immediately and clears any
+  // pending deferred value so the following present does not overwrite it.
+  static constexpr float kQuarterBrightness = 0.25F;
+  static constexpr float kThreeQuarterBrightness = 0.75F;
+  EXPECT_TRUE(
+      display.SetBrightness(kThreeQuarterBrightness, /*defer_backlight=*/true));
+  EXPECT_TRUE(calls->empty());
+  EXPECT_TRUE(
+      display.SetBrightness(kQuarterBrightness, /*defer_backlight=*/false));
+  ASSERT_EQ(calls->size(), 1U);
+  const auto& standalone_call = calls->back();
+  ASSERT_TRUE(standalone_call.brightness.has_value());
+  if (!standalone_call.brightness.has_value()) {
+    return;
+  }
+  EXPECT_FLOAT_EQ(*standalone_call.brightness, kQuarterBrightness);
+  EXPECT_FALSE(standalone_call.present_fence);
+  ValidateAcceptAndPresent(display);
+  EXPECT_EQ(calls->size(), 1U);
+
+  // 4. Turning the backlight off (-1.0F) always dispatches immediately and
+  // clears any pending deferred value.
+  calls->clear();
+  EXPECT_TRUE(
+      display.SetBrightness(kThreeQuarterBrightness, /*defer_backlight=*/true));
+  EXPECT_TRUE(display.SetBrightness(-1.0F, /*defer_backlight=*/true));
+  ASSERT_EQ(calls->size(), 1U);
+  EXPECT_FALSE(calls->back().brightness.has_value());
+  ValidateAcceptAndPresent(display);
+  EXPECT_EQ(calls->size(), 1U);
+
+  // 5. An empty-composition present flushes a pending deferred update with an
+  // empty fence instead of dropping it.
+  calls->clear();
+  ASSERT_TRUE(display.DestroyLayer(1));
+  EXPECT_TRUE(display.SetBrightness(kHalfBrightness, /*defer_backlight=*/true));
+  EXPECT_TRUE(calls->empty());
+  EXPECT_TRUE(display.PresentStagedComposition(std::nullopt, out_present_fence,
+                                               release_fences));
+  ASSERT_EQ(calls->size(), 1U);
+  const auto& empty_present_call = calls->back();
+  ASSERT_TRUE(empty_present_call.brightness.has_value());
+  if (!empty_present_call.brightness.has_value()) {
+    return;
+  }
+  EXPECT_FLOAT_EQ(*empty_present_call.brightness, kHalfBrightness);
+  EXPECT_FALSE(empty_present_call.present_fence);
 }
 
 }  // namespace android::drm_hwcomposer
