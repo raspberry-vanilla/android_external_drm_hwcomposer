@@ -1025,6 +1025,45 @@ TEST_F(HwcDisplayConfigsGeneratorTest,
   EXPECT_STREQ(it->second.mode.GetRawMode().name, "1080p60");
 }
 
+TEST(HwcDisplayConfigTest, IsSimilar) {
+  const HwcDisplayConfig base{
+      .id = 1,
+      .group_id = 1,
+      .mode = CreateModeFloat(1920, 1080, 60.0F, 0, 0, "1080p60"),
+      .output_type = OutputType::kSdr,
+  };
+
+  // Identical mode and output_type with different id/group_id.
+  HwcDisplayConfig similar = base;
+  similar.id = 42;
+  similar.group_id = 7;
+  EXPECT_TRUE(base.IsSimilar(similar));
+
+  // Refresh rate within 1.0 Hz epsilon (e.g. 59.94 Hz vs 60.0 Hz).
+  HwcDisplayConfig close_refresh = base;
+  close_refresh.mode = CreateModeFloat(1920, 1080, 59.94F, 0, 0, "1080p59_94");
+  EXPECT_TRUE(base.IsSimilar(close_refresh));
+
+  // Refresh rate differing by more than 1.0 Hz.
+  HwcDisplayConfig diff_refresh = base;
+  diff_refresh.mode = CreateModeFloat(1920, 1080, 58.9F, 0, 0, "1080p58_9");
+  EXPECT_FALSE(base.IsSimilar(diff_refresh));
+
+  // Different resolution.
+  HwcDisplayConfig diff_width = base;
+  diff_width.mode = CreateModeFloat(2560, 1080, 60.0F, 0, 0, "2560x1080p60");
+  EXPECT_FALSE(base.IsSimilar(diff_width));
+
+  HwcDisplayConfig diff_height = base;
+  diff_height.mode = CreateModeFloat(1920, 1200, 60.0F, 0, 0, "1920x1200p60");
+  EXPECT_FALSE(base.IsSimilar(diff_height));
+
+  // Different output_type.
+  HwcDisplayConfig diff_output = base;
+  diff_output.output_type = OutputType::kHdr10;
+  EXPECT_FALSE(base.IsSimilar(diff_output));
+}
+
 }  // namespace android::drm_hwcomposer
 
 // NOLINTEND(readability-magic-numbers)

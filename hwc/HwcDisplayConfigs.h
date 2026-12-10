@@ -43,6 +43,8 @@ struct HwcDisplayConfig {
   uint32_t group_id{};
   DrmMode mode{};
   OutputType output_type{};
+
+  bool IsSimilar(const HwcDisplayConfig &other) const;
 };
 
 struct HwcDisplayConfigs {

@@ -6612,6 +6612,27 @@ DriveAllowedAtomicCommits(
       std::vector<std::pair<AtomicStateManager*, AtomicCommitResult>>>(results);
 }
 
+std::vector<uint16_t> ExtractProbedModeWidths(
+    const FakeAtomicCommitSink& sink) {
+  std::vector<uint16_t> probed_widths;
+  for (const auto& commit : sink.GetCommitHistory()) {
+    EXPECT_EQ(commit.size(), 1U);
+    if (commit.empty()) {
+      continue;
+    }
+    const auto& args = commit[0];
+    if (args.power_mode == HwcDisplay::PowerMode::kOff &&
+        !args.display_mode.has_value()) {
+      continue;
+    }
+    EXPECT_TRUE(args.display_mode.has_value());
+    if (args.display_mode.has_value()) {
+      probed_widths.push_back(args.display_mode->GetRawMode().hdisplay);
+    }
+  }
+  return probed_widths;
+}
+
 }  // namespace
 
 TEST_F(HwcDisplayTest,
@@ -6655,17 +6676,8 @@ TEST_F(HwcDisplayTest,
   EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
   EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
 
-  std::vector<uint16_t> probed_widths;
-  for (const auto& commit : sink->GetCommitHistory()) {
-    ASSERT_EQ(commit.size(), 1U);
-    const auto& mode = commit[0].display_mode;
-    EXPECT_TRUE(mode.has_value());
-    if (mode.has_value()) {
-      probed_widths.push_back(mode->GetRawMode().hdisplay);
-    }
-  }
   const std::vector<uint16_t> expected = {kUhdWidth, kQhdWidth, kFhdWidth};
-  EXPECT_EQ(probed_widths, expected);
+  EXPECT_EQ(ExtractProbedModeWidths(*sink), expected);
 }
 
 TEST_F(HwcDisplayTest,
@@ -6757,10 +6769,143 @@ TEST_F(HwcDisplayTest,
       /*is_external=*/true);
   ASSERT_NE(second_pipeline, nullptr);
 
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->ClearHistory();
   ASSERT_TRUE(display.SetPipeline(second_pipeline));
   ASSERT_NE(display.GetCurrentConfig(), nullptr);
   EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
   EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
+  const std::vector<uint16_t> expected = {kFhdWidth};
+  EXPECT_EQ(ExtractProbedModeWidths(*sink), expected);
+}
+
+TEST_F(HwcDisplayTest, InitFallsBackFromFailedPrevConfigToPreferredMode) {
+  constexpr DisplayHandle kExternalHandle = 1;
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
+  constexpr uint16_t kQhdWidth = 2560;
+  constexpr uint16_t kQhdHeight = 1440;
+
+  auto first_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kQhdWidth, kQhdHeight, kRefresh60Hz, 0, "1440p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(first_pipeline, nullptr);
+
+  HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(first_pipeline));
+
+  ConfigId qhd_config_id = 0;
+  for (const auto& cfg : display.GetDisplayConfigs()) {
+    if (cfg.mode.GetRawMode().hdisplay == kQhdWidth) {
+      qhd_config_id = cfg.id;
+      break;
+    }
+  }
+  ASSERT_NE(qhd_config_id, 0);
+  ASSERT_EQ(display.SetConfig(qhd_config_id), HwcDisplay::ConfigError::kNone);
+
+  auto second_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kQhdWidth, kQhdHeight, kRefresh60Hz, 0, "1440p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(second_pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetExecuteCommitHook(
+      [](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+             args) {
+        for (const auto& [manager, commit_args] : args) {
+          (void)manager;
+          if (commit_args.display_mode.has_value() &&
+              commit_args.display_mode->GetRawMode().hdisplay == kQhdWidth) {
+            return CommitStatusOr<std::vector<
+                std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+                CommitStatus::Failure(-ENOSPC));
+          }
+        }
+        return DriveAllowedAtomicCommits(args);
+      });
+
+  sink->ClearHistory();
+  ASSERT_TRUE(display.SetPipeline(second_pipeline));
+  EXPECT_TRUE(second_pipeline->atomic_state_manager->IsActive());
+  EXPECT_FALSE(display.HasStagedPowerModeOn());
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kUhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kUhdHeight);
+
+  const std::vector<uint16_t> expected = {kQhdWidth, kUhdWidth};
+  EXPECT_EQ(ExtractProbedModeWidths(*sink), expected);
+}
+
+TEST_F(HwcDisplayTest,
+       InitFallsBackFromFailedPrevAndPreferredWithoutRetryingThem) {
+  constexpr DisplayHandle kExternalHandle = 1;
+  constexpr uint16_t kUhdWidth = 3840;
+  constexpr uint16_t kUhdHeight = 2160;
+  constexpr uint16_t kQhdWidth = 2560;
+  constexpr uint16_t kQhdHeight = 1440;
+
+  auto first_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kQhdWidth, kQhdHeight, kRefresh60Hz, 0, "1440p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(first_pipeline, nullptr);
+
+  HwcDisplay display(kExternalHandle, /*is_virtual=*/false, &hwc);
+  ASSERT_TRUE(display.SetPipeline(first_pipeline));
+
+  ConfigId qhd_config_id = 0;
+  for (const auto& cfg : display.GetDisplayConfigs()) {
+    if (cfg.mode.GetRawMode().hdisplay == kQhdWidth) {
+      qhd_config_id = cfg.id;
+      break;
+    }
+  }
+  ASSERT_NE(qhd_config_id, 0);
+  ASSERT_EQ(display.SetConfig(qhd_config_id), HwcDisplay::ConfigError::kNone);
+
+  auto second_pipeline = CreatePipelineWithModes(
+      {CreateFakeDrmMode(kUhdWidth, kUhdHeight, kRefresh60Hz,
+                         DRM_MODE_TYPE_PREFERRED, "2160p60"),
+       CreateFakeDrmMode(kQhdWidth, kQhdHeight, kRefresh60Hz, 0, "1440p60"),
+       CreateFakeDrmMode(kFhdWidth, kFhdHeight, kRefresh60Hz, 0, "1080p60")},
+      /*is_external=*/true);
+  ASSERT_NE(second_pipeline, nullptr);
+
+  auto* sink = fake_device->GetFakeAtomicCommitSink();
+  sink->SetExecuteCommitHook(
+      [](const std::vector<std::pair<AtomicStateManager*, AtomicCommitArgs>>&
+             args) {
+        for (const auto& [manager, commit_args] : args) {
+          (void)manager;
+          if (commit_args.display_mode.has_value() &&
+              commit_args.display_mode->GetRawMode().hdisplay > kFhdWidth) {
+            return CommitStatusOr<std::vector<
+                std::pair<AtomicStateManager*, AtomicCommitResult>>>(
+                CommitStatus::Failure(-ENOSPC));
+          }
+        }
+        return DriveAllowedAtomicCommits(args);
+      });
+
+  sink->ClearHistory();
+  ASSERT_TRUE(display.SetPipeline(second_pipeline));
+  EXPECT_TRUE(second_pipeline->atomic_state_manager->IsActive());
+  EXPECT_FALSE(display.HasStagedPowerModeOn());
+  ASSERT_NE(display.GetCurrentConfig(), nullptr);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().hdisplay, kFhdWidth);
+  EXPECT_EQ(display.GetCurrentConfig()->mode.GetRawMode().vdisplay, kFhdHeight);
+
+  const std::vector<uint16_t> expected = {kQhdWidth, kUhdWidth, kFhdWidth};
+  EXPECT_EQ(ExtractProbedModeWidths(*sink), expected);
 }
 
 TEST_F(HwcDisplayTest,

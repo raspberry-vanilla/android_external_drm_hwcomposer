@@ -40,8 +40,16 @@ constexpr uint32_t kSyncLen = 10;
 constexpr uint32_t kBackPorch = 10;
 constexpr uint32_t kFrontPorch = 10;
 constexpr uint32_t kHzInKHz = 1000;
+constexpr float kRefreshRateEpsilon = 1.F;
 
 namespace android::drm_hwcomposer {
+
+bool HwcDisplayConfig::IsSimilar(const HwcDisplayConfig &other) const {
+  return mode.SameSize(other.mode) &&
+         fabsf(mode.GetVRefresh() - other.mode.GetVRefresh()) <
+             kRefreshRateEpsilon &&
+         output_type == other.output_type;
+}
 
 HwcDisplayConfigs HwcDisplayConfigsGenerator::GetFakeMode(uint16_t width,
                                                           uint16_t height) {
@@ -209,12 +217,11 @@ bool HwcDisplayConfigs::SanitizeGroups() {
   /* A config group should not contain 2 modes with FPS delta less than ~1HZ
    * otherwise android.graphics.cts.SetFrameRateTest CTS will fail
    */
-  constexpr float kMinFpsDelta = 1.0;
   std::unordered_set<ConfigId> configs_to_erase;
 
   // First pass: protect preferred_config_id by pruning any other config in the
-  // same group and output_type whose refresh rate is within kMinFpsDelta of the
-  // preferred config first, so transitive chains (e.g. 59.40Hz, 59.94Hz,
+  // same group and output_type whose refresh rate is within kRefreshRateEpsilon
+  // of the preferred config first, so transitive chains (e.g. 59.40Hz, 59.94Hz,
   // 60.00Hz preferred) cannot allow an intermediate config to survive and
   // subsequently erase preferred_config_id.
   auto pref_it = hwc_configs.find(preferred_config_id);
@@ -226,7 +233,7 @@ bool HwcDisplayConfigs::SanitizeGroups() {
         continue;
       }
       if (fabsf(cfg.mode.GetVRefresh() - pref_cfg.mode.GetVRefresh()) <
-          kMinFpsDelta) {
+          kRefreshRateEpsilon) {
         ALOGI(
             "Group %i: Skipping display mode %s (Refresh rate value is "
             "too close to preferred mode %s)",
@@ -260,7 +267,7 @@ bool HwcDisplayConfigs::SanitizeGroups() {
       }
 
       if (fabsf(config1.mode.GetVRefresh() - config2.mode.GetVRefresh()) >=
-          kMinFpsDelta) {
+          kRefreshRateEpsilon) {
         continue;
       }
 
