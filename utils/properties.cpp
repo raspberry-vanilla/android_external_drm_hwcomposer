@@ -16,6 +16,7 @@
 
 #include "properties.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -337,8 +338,17 @@ auto Properties::IsEmulator() -> bool {
           strcmp(prop, "cutf_cvm") == 0);
 }
 
-auto Properties::EarlyBootAnimationPath() -> std::string {
+auto Properties::EarlyBootAnimationPath(uint32_t width, uint32_t height)
+    -> std::string {
   char path[PROPERTY_VALUE_MAX] = {};
+  if (width > 0 && height > 0) {
+    const std::string key = "ro.vendor.hwc.bootanim.path." +
+                            std::to_string(width) + "x" +
+                            std::to_string(height);
+    if (property_get(key.c_str(), path, "") > 0) {
+      return path;
+    }
+  }
   property_get("ro.vendor.hwc.bootanim.path", path, "/vendor/etc/bootanim.raw");
   return path;
 }

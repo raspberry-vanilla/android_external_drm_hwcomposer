@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -74,12 +75,15 @@ class Properties {
   static auto ScaleBrightnessRangeToMinBrightness() -> bool;
 
   /**
-   * Retrieves the filesystem path to the early boot animation package file
-   * from the ro.vendor.hwc.bootanim.path system property.
+   * Retrieves the filesystem path to the early boot animation package file.
+   * When width and height are non-zero, checks
+   * ro.vendor.hwc.bootanim.path.<width>x<height> first and falls back to
+   * ro.vendor.hwc.bootanim.path if unset.
    *
    * Default: "/vendor/etc/bootanim.raw"
    */
-  static auto EarlyBootAnimationPath() -> std::string;
+  static auto EarlyBootAnimationPath(uint32_t width = 0, uint32_t height = 0)
+      -> std::string;
 
   /**
    * Signals whether the early boot animation has completed playback and

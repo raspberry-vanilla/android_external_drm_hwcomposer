@@ -172,6 +172,11 @@ class HwcDisplay : public ICompositorDisplay {
   // Get the config representing the mode that has been committed to KMS.
   auto GetCurrentConfig() const -> const HwcDisplayConfig *;
 
+  // Get the preferred config advertised by the connector.
+  auto GetPreferredConfig() const -> const HwcDisplayConfig * {
+    return GetConfig(configs_.preferred_config_id);
+  }
+
   // Get the config that was last requested through SetActiveConfig and similar
   // functions. This may differ from the GetCurrentConfig if the config change
   // is queued up to take effect in the future.
