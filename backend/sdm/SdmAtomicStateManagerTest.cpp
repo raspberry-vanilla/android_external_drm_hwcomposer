@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include <system/graphics-base-v1.0.h>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <xf86drmMode.h>
@@ -235,6 +237,36 @@ struct SdmAtomicStateManagerTest : public ::testing::Test {
                                                       &lifecycle_intf,
                                                       &draw_cycle_intf,
                                                       &settings_intf);
+  }
+
+  void ExpectClientTargetDataspace(HwcColorspace colorspace,
+                                   TransferFunction tf,
+                                   BufferSampleRange sample_range,
+                                   int32_t expected_dataspace) {
+    InitManagerWithNativeColorMode();
+
+    auto plan = std::make_shared<LayerToPlaneJoiningPlan>();
+    LayerData client_layer{};
+    client_layer.colorspace = colorspace;
+    client_layer.transfer_func = tf;
+    client_layer.bi = BufferInfo{};
+    client_layer.bi->sample_range = sample_range;
+    client_layer.bi->fds_shared = SnapAllocHandle::Create(nullptr);
+    plan->plan.emplace_back(std::move(client_layer), nullptr, 0);
+    plan->client_z_order = 0;
+
+    AtomicCommitArgs args{};
+    args.composition = plan;
+
+    EXPECT_CALL(draw_cycle_intf, SetClientTarget(kTestSdmDisplayId, nullptr, _,
+                                                 expected_dataspace, _, _))
+        .Times(1)
+        .WillOnce(Return(sdm::kErrorNone));
+    EXPECT_CALL(draw_cycle_intf, PresentDisplay(kTestSdmDisplayId, _))
+        .Times(1)
+        .WillOnce(Return(sdm::kErrorNone));
+
+    EXPECT_TRUE(manager->ExecuteAtomicCommit(args).has_value());
   }
 
   NiceMock<MockSdmLifeCycleIntf> lifecycle_intf;
@@ -752,6 +784,39 @@ TEST_F(SdmAtomicStateManagerTest,
   commit_args.writeback = writeback;
   EXPECT_TRUE(manager->ExecuteAtomicCommit(commit_args).has_value());
   EXPECT_EQ(writeback->TakeOutFence(), nullptr);
+}
+
+TEST_F(SdmAtomicStateManagerTest,
+       UpdateClientTargetPassesReconstructedDataspace) {
+  const int32_t expected_dataspace = static_cast<int32_t>(
+                                         HAL_DATASPACE_STANDARD_BT709) |
+                                     static_cast<int32_t>(
+                                         HAL_DATASPACE_TRANSFER_SRGB) |
+                                     static_cast<int32_t>(
+                                         HAL_DATASPACE_RANGE_FULL);
+  ExpectClientTargetDataspace(HwcColorspace::kBt709, TransferFunction::kSrgb,
+                              BufferSampleRange::kFullRange,
+                              expected_dataspace);
+}
+
+TEST_F(SdmAtomicStateManagerTest, UpdateClientTargetPassesHdrDataspace) {
+  const int32_t expected_dataspace = static_cast<int32_t>(
+                                         HAL_DATASPACE_STANDARD_BT2020) |
+                                     static_cast<int32_t>(
+                                         HAL_DATASPACE_TRANSFER_ST2084) |
+                                     static_cast<int32_t>(
+                                         HAL_DATASPACE_RANGE_FULL);
+  ExpectClientTargetDataspace(HwcColorspace::kBt2020, TransferFunction::kPq,
+                              BufferSampleRange::kFullRange,
+                              expected_dataspace);
+}
+
+TEST_F(SdmAtomicStateManagerTest,
+       UpdateClientTargetPassesUnknownDataspaceByDefault) {
+  ExpectClientTargetDataspace(HwcColorspace::kDefault,
+                              TransferFunction::kUnknown,
+                              BufferSampleRange::kUndefined,
+                              HAL_DATASPACE_UNKNOWN);
 }
 }  // namespace
 }  // namespace android::drm_hwcomposer

@@ -34,8 +34,10 @@
 #include <sdm_display_intf_settings.h>
 #include <utils/fence.h>
 
+#include "backend/sdm/SdmCompositionPlanner.h"
 #include "backend/sdm/SnapAllocHandle.h"
 #include "backend/sdm/sdm_error.h"
+#include "bufferinfo/BufferInfo.h"
 #include "compositor/DisplayInfo.h"
 #include "compositor/LayerData.h"
 #include "compositor/LayerToPlaneJoiningPlan.h"
@@ -391,8 +393,9 @@ bool SdmAtomicStateManager::UpdateClientTarget(
 
   // TODO: Plumb the client target damage regions.
   sdm::SDMRegion region{0, {}};
-  // TODO: What should these be filled out to?
-  int32_t dataspace = 0;
+  auto dataspace = static_cast<int32_t>(
+      ReconstructDataspace(layer_data->colorspace, layer_data->transfer_func,
+                           layer_data->bi->sample_range));
   uint32_t version = 0;
   auto display_error = draw_cycle_intf_
                            ->SetClientTarget(sdm_display_id_,
