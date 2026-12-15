@@ -77,6 +77,9 @@ class SdmAtomicStateManager : public AtomicStateManager {
 
   // Get the supported color modes from the SDMDisplaySettingsIntf.
   std::vector<int32_t> GetSdmColorModes() const;
+  bool SupportsColorMode(ColorMode mode) const;
+  std::optional<ColorMode> ResolveSdmColorMode(
+      const AtomicCommitArgs& args) const;
 
   void InitDisplayConfigs();
   std::optional<uint32_t> GetSdmConfigId(const DrmMode& mode) const;

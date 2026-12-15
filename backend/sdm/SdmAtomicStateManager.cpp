@@ -18,6 +18,7 @@
 
 #include "backend/sdm/SdmAtomicStateManager.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +76,20 @@ std::optional<ColorMode> ToColorMode(int32_t sdm_color_mode) {
   }
   return static_cast<ColorMode>(sdm_color_mode);
 }
+
+bool ShouldPromoteToBt2020(ColorMode mode) {
+  switch (mode) {
+    case ColorMode::kNative:
+    case ColorMode::kBt2020:
+    case ColorMode::kBt2100Pq:
+    case ColorMode::kBt2100Hlg:
+    case ColorMode::kDisplayBt2020:
+      return false;
+    default:
+      return true;
+  }
+}
+
 }  // namespace
 
 SdmAtomicStateManager::SdmAtomicStateManager(
@@ -189,6 +204,29 @@ std::optional<uint32_t> SdmAtomicStateManager::GetSdmConfigId(
   return best_config_idx;
 }
 
+bool SdmAtomicStateManager::SupportsColorMode(ColorMode mode) const {
+  return std::find(color_modes_.begin(), color_modes_.end(), mode) !=
+         color_modes_.end();
+}
+
+std::optional<ColorMode> SdmAtomicStateManager::ResolveSdmColorMode(
+    const AtomicCommitArgs& args) const {
+  if (!args.color_mode) {
+    return std::nullopt;
+  }
+
+  ColorMode mode = *args.color_mode;
+  if (args.colorspace == HwcColorspace::kBt2020 &&
+      ShouldPromoteToBt2020(mode) &&
+      SupportsColorMode(ColorMode::kDisplayBt2020)) {
+    // SDM sets the display's output colorspace from the active ColorMode
+    // rather than a separate colorspace property. Select DISPLAY_BT2020 when
+    // the commit requests BT.2020 output.
+    mode = ColorMode::kDisplayBt2020;
+  }
+  return mode;
+}
+
 std::vector<DrmMode> SdmAtomicStateManager::FilterModes(
     const std::vector<DrmMode>& modes) const {
   std::vector<DrmMode> supported_modes;
@@ -269,12 +307,13 @@ std::optional<AtomicCommitResult> SdmAtomicStateManager::ExecuteAtomicCommit(
       power_mode_ = *new_power_mode;
     }
   }
-  if (args.color_mode &&
-      (!last_color_mode_ || *args.color_mode != *last_color_mode_)) {
+  auto target_color_mode = ResolveSdmColorMode(args);
+  if (target_color_mode &&
+      (!last_color_mode_ || *target_color_mode != *last_color_mode_)) {
     // Hardcode to colorimetric render intent.
     constexpr int32_t kColorimetricRenderIntent = 0;
     auto display_error = settings_intf_->SetColorModeWithRenderIntent(
-        sdm_display_id_, static_cast<int32_t>(*args.color_mode),
+        sdm_display_id_, static_cast<int32_t>(*target_color_mode),
         kColorimetricRenderIntent);
     if (display_error != sdm::kErrorNone) {
       // Log the error and let the rest of the composition proceed so an
@@ -282,7 +321,7 @@ std::optional<AtomicCommitResult> SdmAtomicStateManager::ExecuteAtomicCommit(
       ALOGE("SetColorModeWithRenderIntent failed: %s",
             ErrorToString(display_error).c_str());
     }
-    last_color_mode_ = args.color_mode;
+    last_color_mode_ = target_color_mode;
   }
   if (args.color_matrix &&
       (!last_color_matrix_ || *args.color_matrix != *last_color_matrix_)) {

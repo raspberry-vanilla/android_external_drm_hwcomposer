@@ -18,6 +18,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -193,13 +194,29 @@ DrmMode MakeTestDrmMode(uint16_t width, uint16_t height, uint32_t vrefresh_hz) {
 
 struct SdmAtomicStateManagerTest : public ::testing::Test {
   void InitManagerWithNativeColorMode() {
+    InitManagerWithColorModes({ColorMode::kNative});
+  }
+
+  void InitManagerWithColorModes(const std::vector<ColorMode>& modes) {
+    supported_color_modes.clear();
+    supported_color_modes.reserve(modes.size());
+    for (ColorMode mode : modes) {
+      supported_color_modes.push_back(static_cast<int32_t>(mode));
+    }
+
     ON_CALL(settings_intf, GetColorModes(kTestSdmDisplayId, _, nullptr))
-        .WillByDefault(DoAll(SetArgPointee<1>(1U), Return(sdm::kErrorNone)));
+        .WillByDefault([this](uint64_t, uint32_t* out_num_modes, int32_t*) {
+          *out_num_modes = static_cast<uint32_t>(supported_color_modes.size());
+          return sdm::kErrorNone;
+        });
     ON_CALL(settings_intf, GetColorModes(kTestSdmDisplayId, _, NotNull()))
-        .WillByDefault(
-            DoAll(SetArgPointee<1>(1U),
-                  SetArgPointee<2>(static_cast<int32_t>(ColorMode::kNative)),
-                  Return(sdm::kErrorNone)));
+        .WillByDefault([this](uint64_t, uint32_t* out_num_modes,
+                              int32_t* out_modes) {
+          *out_num_modes = static_cast<uint32_t>(supported_color_modes.size());
+          std::copy(supported_color_modes.begin(), supported_color_modes.end(),
+                    out_modes);
+          return sdm::kErrorNone;
+        });
 
     std::map<uint32_t, sdm::DisplayConfigVariableInfo> configs;
     sdm::DisplayConfigVariableInfo cfg{};
@@ -272,6 +289,7 @@ struct SdmAtomicStateManagerTest : public ::testing::Test {
   NiceMock<MockSdmLifeCycleIntf> lifecycle_intf;
   NiceMock<MockSdmDrawCycleIntf> draw_cycle_intf;
   NiceMock<MockSdmSettingsIntf> settings_intf;
+  std::vector<int32_t> supported_color_modes;
   std::unique_ptr<SdmAtomicStateManager> manager;
 };
 
@@ -817,6 +835,139 @@ TEST_F(SdmAtomicStateManagerTest,
                               TransferFunction::kUnknown,
                               BufferSampleRange::kUndefined,
                               HAL_DATASPACE_UNKNOWN);
+}
+
+TEST_F(SdmAtomicStateManagerTest,
+       Bt2020ColorspaceMapsSrgbToDisplayBt2020AndDeduplicates) {
+  InitManagerWithColorModes(
+      {ColorMode::kNative, ColorMode::kSrgb, ColorMode::kDisplayBt2020});
+
+  EXPECT_CALL(settings_intf,
+              SetColorModeWithRenderIntent(kTestSdmDisplayId,
+                                           static_cast<int32_t>(
+                                               ColorMode::kDisplayBt2020),
+                                           0))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+
+  AtomicCommitArgs srgb_args{};
+  srgb_args.colorspace = HwcColorspace::kBt2020;
+  srgb_args.color_mode = ColorMode::kSrgb;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(srgb_args).has_value());
+
+  AtomicCommitArgs bt2020_args{};
+  bt2020_args.colorspace = HwcColorspace::kBt2020;
+  bt2020_args.color_mode = ColorMode::kDisplayBt2020;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(bt2020_args).has_value());
+}
+
+TEST_F(SdmAtomicStateManagerTest, Bt2020ColorspacePreservesNativeColorMode) {
+  InitManagerWithColorModes(
+      {ColorMode::kNative, ColorMode::kSrgb, ColorMode::kDisplayBt2020});
+
+  EXPECT_CALL(settings_intf,
+              SetColorModeWithRenderIntent(kTestSdmDisplayId,
+                                           static_cast<int32_t>(
+                                               ColorMode::kNative),
+                                           0))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+
+  AtomicCommitArgs args{};
+  args.colorspace = HwcColorspace::kBt2020;
+  args.color_mode = ColorMode::kNative;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(args).has_value());
+}
+
+TEST_F(SdmAtomicStateManagerTest,
+       Bt2020ColorspacePreservesExplicitHdrColorModes) {
+  InitManagerWithColorModes({ColorMode::kNative, ColorMode::kSrgb,
+                             ColorMode::kDisplayBt2020, ColorMode::kBt2020,
+                             ColorMode::kBt2100Pq, ColorMode::kBt2100Hlg});
+
+  {
+    InSequence seq;
+    EXPECT_CALL(settings_intf,
+                SetColorModeWithRenderIntent(kTestSdmDisplayId,
+                                             static_cast<int32_t>(
+                                                 ColorMode::kBt2100Pq),
+                                             0))
+        .WillOnce(Return(sdm::kErrorNone));
+    EXPECT_CALL(settings_intf,
+                SetColorModeWithRenderIntent(kTestSdmDisplayId,
+                                             static_cast<int32_t>(
+                                                 ColorMode::kBt2100Hlg),
+                                             0))
+        .WillOnce(Return(sdm::kErrorNone));
+    EXPECT_CALL(settings_intf,
+                SetColorModeWithRenderIntent(kTestSdmDisplayId,
+                                             static_cast<int32_t>(
+                                                 ColorMode::kBt2020),
+                                             0))
+        .WillOnce(Return(sdm::kErrorNone));
+  }
+
+  AtomicCommitArgs pq_args{};
+  pq_args.colorspace = HwcColorspace::kBt2020;
+  pq_args.color_mode = ColorMode::kBt2100Pq;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(pq_args).has_value());
+
+  AtomicCommitArgs hlg_args{};
+  hlg_args.colorspace = HwcColorspace::kBt2020;
+  hlg_args.color_mode = ColorMode::kBt2100Hlg;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(hlg_args).has_value());
+
+  AtomicCommitArgs bt2020_args{};
+  bt2020_args.colorspace = HwcColorspace::kBt2020;
+  bt2020_args.color_mode = ColorMode::kBt2020;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(bt2020_args).has_value());
+}
+
+TEST_F(SdmAtomicStateManagerTest, DefaultColorspacePreservesDisplayBt2020) {
+  InitManagerWithColorModes(
+      {ColorMode::kNative, ColorMode::kSrgb, ColorMode::kDisplayBt2020});
+
+  EXPECT_CALL(settings_intf,
+              SetColorModeWithRenderIntent(kTestSdmDisplayId,
+                                           static_cast<int32_t>(
+                                               ColorMode::kDisplayBt2020),
+                                           0))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+
+  AtomicCommitArgs args{};
+  args.colorspace = HwcColorspace::kDefault;
+  args.color_mode = ColorMode::kDisplayBt2020;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(args).has_value());
+}
+
+TEST_F(SdmAtomicStateManagerTest,
+       Bt2020ColorspaceKeepsSrgbWhenDisplayBt2020Unsupported) {
+  InitManagerWithColorModes({ColorMode::kNative, ColorMode::kSrgb});
+
+  EXPECT_CALL(settings_intf, SetColorModeWithRenderIntent(kTestSdmDisplayId,
+                                                          static_cast<int32_t>(
+                                                              ColorMode::kSrgb),
+                                                          0))
+      .Times(1)
+      .WillOnce(Return(sdm::kErrorNone));
+
+  AtomicCommitArgs args{};
+  args.colorspace = HwcColorspace::kBt2020;
+  args.color_mode = ColorMode::kSrgb;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(args).has_value());
+}
+
+TEST_F(SdmAtomicStateManagerTest,
+       Bt2020ColorspaceWithoutColorModeSkipsSetColorMode) {
+  InitManagerWithColorModes(
+      {ColorMode::kNative, ColorMode::kSrgb, ColorMode::kDisplayBt2020});
+
+  EXPECT_CALL(settings_intf, SetColorModeWithRenderIntent(_, _, _)).Times(0);
+
+  AtomicCommitArgs args{};
+  args.colorspace = HwcColorspace::kBt2020;
+  EXPECT_TRUE(manager->ExecuteAtomicCommit(args).has_value());
 }
 }  // namespace
 }  // namespace android::drm_hwcomposer
