@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace android::drm_hwcomposer {
 
@@ -99,9 +100,12 @@ class Properties {
 
   /**
    * Retrieves the physical hardware hold time in milliseconds for the first
-   * frame of the early boot animation via vendor.hwc.drm.early_boot_hold_ms.
+   * frame of the early boot animation. When panel_id is non-empty, checks
+   * vendor.hwc.drm.early_boot_hold_ms.<panel_id> first before falling back to
+   * vendor.hwc.drm.early_boot_hold_ms, debug.hwc.early_boot_hold_ms, and
+   * finally the default (1000 ms).
    */
-  static auto EarlyBootAnimationHoldMs() -> int;
+  static auto EarlyBootAnimationHoldMs(std::string_view panel_id = {}) -> int;
 
   /**
    * Determines whether the early boot animation is enabled via the

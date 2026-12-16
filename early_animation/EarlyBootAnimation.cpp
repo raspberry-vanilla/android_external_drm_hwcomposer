@@ -19,6 +19,8 @@
 #include "EarlyBootAnimation.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
@@ -77,6 +79,7 @@
 #include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
 #include "utils/ColorUtil.h"
+#include "utils/EdidWrapper.h"
 #include "utils/fd.h"
 #include "utils/log.h"
 #include "utils/properties.h"
@@ -297,6 +300,33 @@ bool WithLockedDisplay(HwcDisplay* display, DrmHwc* hwc, Fn&& fn) {
   return std::forward<Fn>(fn)(locked_display->Get());
 }
 
+std::string GetPanelIdForDisplay(const HwcDisplay* display) {
+  if (display == nullptr || display->GetEdid() == nullptr) {
+    return {};
+  }
+  const auto info = display->GetEdid()->GetVendorProductInfo();
+  constexpr size_t kPnpIdLength = 3;
+  constexpr size_t kProductHexSuffixLength = 5;
+  constexpr size_t kProductHexBufferSize = 8;
+  if (info.manufacturer.size() != kPnpIdLength) {
+    return {};
+  }
+  std::string panel_id;
+  panel_id.reserve(kPnpIdLength + kProductHexSuffixLength);
+  for (char ch : info.manufacturer) {
+    const auto uch = static_cast<unsigned char>(ch);
+    if (std::isalnum(uch) == 0) {
+      return {};
+    }
+    panel_id.push_back(static_cast<char>(std::tolower(uch)));
+  }
+  std::array<char, kProductHexBufferSize> prod_hex{};
+  std::snprintf(prod_hex.data(), prod_hex.size(), "_%04x",
+                static_cast<unsigned int>(info.product_code));
+  panel_id.append(prod_hex.data());
+  return panel_id;
+}
+
 std::string GetAnimationPathForDisplay(const HwcDisplay* display) {
   if (display == nullptr) {
     return Properties::EarlyBootAnimationPath();
@@ -310,6 +340,19 @@ std::string GetAnimationPathForDisplay(const HwcDisplay* display) {
   }
   return Properties::EarlyBootAnimationPath(config->mode.GetRawMode().hdisplay,
                                             config->mode.GetRawMode().vdisplay);
+}
+
+int GetHoldMsForDisplay(const HwcDisplay* display) {
+  const std::string panel_id = GetPanelIdForDisplay(display);
+  const int hold_ms = std::max(0,
+                               Properties::EarlyBootAnimationHoldMs(panel_id));
+  if (!panel_id.empty()) {
+    ALOGD("EarlyBootAnimation: Resolved hold_ms=%d for panel %s", hold_ms,
+          panel_id.c_str());
+  } else {
+    ALOGD("EarlyBootAnimation: Resolved hold_ms=%d (no panel EDID)", hold_ms);
+  }
+  return hold_ms;
 }
 
 }  // namespace
@@ -327,7 +370,8 @@ std::unique_ptr<EarlyBootAnimation> EarlyBootAnimation::CreateInstance(
 EarlyBootAnimation::EarlyBootAnimation(HwcDisplay* display, DrmHwc* hwc)
     : display_(display),
       hwc_(hwc),
-      animation_path_(GetAnimationPathForDisplay(display)) {
+      animation_path_(GetAnimationPathForDisplay(display)),
+      first_frame_hold_ms_(GetHoldMsForDisplay(display)) {
 }
 
 EarlyBootAnimation::~EarlyBootAnimation() {
@@ -584,9 +628,9 @@ void EarlyBootAnimation::WaitForCompletion() {
   // playback duration (num_frames * frame_duration_) plus the first-frame hold
   // duration plus the programmable post-frame hold duration (hold_duration_ms),
   // with an added 3-second safety watchdog buffer to prevent false timeouts.
-  const int hold_ms = std::max(0, Properties::EarlyBootAnimationHoldMs());
   const auto expected_duration = (header_.num_frames * frame_duration_) +
-                                 std::chrono::milliseconds(hold_ms) +
+                                 std::chrono::milliseconds(
+                                     first_frame_hold_ms_) +
                                  std::chrono::milliseconds(
                                      header_.hold_duration_ms);
   static constexpr auto kWatchdogBuffer = std::chrono::seconds(5);
@@ -732,9 +776,9 @@ void EarlyBootAnimation::Loop(UniqueFd fd) {
             frame_count);
     }
 
-    const auto hold_ms = Properties::EarlyBootAnimationHoldMs();
-    if (frame_count == 0 && hold_ms > 0) {
-      const auto first_frame_hold = std::chrono::milliseconds(hold_ms);
+    if (frame_count == 0 && first_frame_hold_ms_ > 0) {
+      const auto first_frame_hold = std::chrono::milliseconds(
+          first_frame_hold_ms_);
       ALOGD("EarlyBootAnimation: First frame committed, holding for %lldms",
             static_cast<long long>(first_frame_hold.count()));
       {

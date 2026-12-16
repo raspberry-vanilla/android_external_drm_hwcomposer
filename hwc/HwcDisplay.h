@@ -202,6 +202,10 @@ class HwcDisplay : public ICompositorDisplay {
 
   auto GetDisplayBoundsMm() const -> std::pair<int32_t, int32_t>;
 
+  auto GetEdid() const -> const EdidWrapperUnique & {
+    return edid_wrapper_;
+  }
+
   // To be called after SetDisplayProperties. Returns an empty vector if the
   // requested layers have been validated, otherwise the vector describes
   // the requested composition type changes.
@@ -509,10 +513,6 @@ class HwcDisplay : public ICompositorDisplay {
                             TransferFunction transfer_function);
   void SetOutputType(OutputType hdr_output_type);
   void FlushPendingBacklight(SharedFd present_fence = {});
-
-  auto GetEdid() const -> const EdidWrapperUnique & {
-    return edid_wrapper_;
-  }
 
   void LogModesOnHotplug();
   void LogConfigResult(const AtomicCommitArgs &args, bool success,

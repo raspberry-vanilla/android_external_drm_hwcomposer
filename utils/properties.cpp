@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "utils/ColorUtil.h"
 #include "utils/log.h"
@@ -379,12 +380,17 @@ auto Properties::EarlyBootUseGralloc() -> bool {
   return (property_get_bool("vendor.hwc.drm.early_boot_use_gralloc", 0) != 0);
 }
 
-auto Properties::EarlyBootAnimationHoldMs() -> int {
+auto Properties::EarlyBootAnimationHoldMs(std::string_view panel_id) -> int {
   constexpr int kDefaultEarlyBootHoldMs = 1000;
-  return property_get_int32("vendor.hwc.drm.early_boot_hold_ms",
-                            // Use legacy name as first-level fallback.
-                            property_get_int32("debug.hwc.early_boot_hold_ms",
-                                               kDefaultEarlyBootHoldMs));
+  std::string panel_key = "vendor.hwc.drm.early_boot_hold_ms.";
+  panel_key.append(panel_id);
+  return property_get_int32(
+      panel_key.c_str(),
+      // Use panel-agnostic property as first-level fallback.
+      property_get_int32("vendor.hwc.drm.early_boot_hold_ms",
+                         // Use legacy name as second-level fallback.
+                         property_get_int32("debug.hwc.early_boot_hold_ms",
+                                            kDefaultEarlyBootHoldMs)));
 }
 
 auto Properties::BootAnimationCompleted() -> bool {
