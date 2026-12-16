@@ -584,9 +584,9 @@ void EarlyBootAnimation::WaitForCompletion() {
   // playback duration (num_frames * frame_duration_) plus the first-frame hold
   // duration plus the programmable post-frame hold duration (hold_duration_ms),
   // with an added 3-second safety watchdog buffer to prevent false timeouts.
+  const int hold_ms = std::max(0, Properties::EarlyBootAnimationHoldMs());
   const auto expected_duration = (header_.num_frames * frame_duration_) +
-                                 std::chrono::milliseconds(
-                                     Properties::EarlyBootAnimationHoldMs()) +
+                                 std::chrono::milliseconds(hold_ms) +
                                  std::chrono::milliseconds(
                                      header_.hold_duration_ms);
   static constexpr auto kWatchdogBuffer = std::chrono::seconds(5);
@@ -692,7 +692,7 @@ void EarlyBootAnimation::Loop(UniqueFd fd) {
   while (state_ == AnimationState::kRunning) {
     ATRACE_NAME("HwcBootAnimFrame");
     ATRACE_INT("HwcBootAnimFrameIdx", frame_count);
-    auto frame_start = std::chrono::steady_clock::now();
+    auto frame_deadline = std::chrono::steady_clock::now() + frame_duration_;
 
     if (frame_count >= header_.num_frames) {
       ALOGD("EarlyBootAnimation: Reached end of frames, stopping animation");
@@ -748,6 +748,7 @@ void EarlyBootAnimation::Loop(UniqueFd fd) {
           break;
         }
       }
+      frame_deadline += first_frame_hold;
     }
 
     // Programmable frame hold logic: hold the target frame once committed to
@@ -755,6 +756,7 @@ void EarlyBootAnimation::Loop(UniqueFd fd) {
     if (frame_count == header_.hold_frame && hold_count == 0) {
       HandleFrameHold();
       hold_count = 1;
+      frame_deadline += std::chrono::milliseconds(header_.hold_duration_ms);
     }
 
     if (presented) {
@@ -764,7 +766,7 @@ void EarlyBootAnimation::Loop(UniqueFd fd) {
 
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_.wait_until(lock, frame_start + frame_duration_,
+      cv_.wait_until(lock, frame_deadline,
                      [this] { return state_ != AnimationState::kRunning; });
     }
   }

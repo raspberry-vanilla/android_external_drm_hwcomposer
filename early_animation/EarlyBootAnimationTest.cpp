@@ -1847,6 +1847,84 @@ TEST_F(EarlyBootAnimationTest,
 
   EXPECT_FALSE(CreateAnimInstance(display));
 }
+
+TEST_F(EarlyBootAnimationTest, FirstFrameHoldIsAdditiveWithFrameDuration) {
+  AnimationHeader hdr{};
+  std::memcpy(hdr.magic.data(), "RAWF", 4);
+  hdr.width = 4;
+  hdr.height = 4;
+  hdr.fps = 20;
+  hdr.num_frames = 1;
+  hdr.format = DRM_FORMAT_ARGB8888;
+  std::vector<uint8_t> pixels(static_cast<size_t>(hdr.width) * hdr.height * 4,
+                              0x5AU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  const ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "40");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  HwcDisplay* display = CreateBoundPrimaryDisplayWithModes(
+      {CreateFakeDrmMode(16, 16, 20, DRM_MODE_TYPE_PREFERRED, "16p20")});
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display, &GetStubHwc()));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(TriggerStart());
+  WaitForCompletion();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  TriggerStop();
+
+  // 20 Hz frame duration (50ms) + 40ms first-frame hold = 90ms expected.
+  // Before the fix, holds <= frame_duration_ were swallowed into 50ms.
+  EXPECT_GE(elapsed, std::chrono::milliseconds(80));
+}
+
+TEST_F(EarlyBootAnimationTest,
+       ProgrammableFrameHoldIsAdditiveWithFrameDuration) {
+  AnimationHeader hdr{};
+  std::memcpy(hdr.magic.data(), "RAWF", 4);
+  hdr.width = 4;
+  hdr.height = 4;
+  hdr.fps = 20;
+  hdr.num_frames = 1;
+  hdr.format = DRM_FORMAT_ARGB8888;
+  hdr.hold_frame = 0;
+  hdr.hold_duration_ms = 40;
+  std::vector<uint8_t> pixels(static_cast<size_t>(hdr.width) * hdr.height * 4,
+                              0x5AU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  const ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  HwcDisplay* display = CreateBoundPrimaryDisplayWithModes(
+      {CreateFakeDrmMode(16, 16, 20, DRM_MODE_TYPE_PREFERRED, "16p20")});
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display, &GetStubHwc()));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(TriggerStart());
+  WaitForCompletion();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  TriggerStop();
+
+  // 20 Hz frame duration (50ms) + 40ms programmable hold = 90ms expected.
+  EXPECT_GE(elapsed, std::chrono::milliseconds(80));
+}
 // NOLINTEND(readability-magic-numbers)
 
 }  // namespace android::drm_hwcomposer
