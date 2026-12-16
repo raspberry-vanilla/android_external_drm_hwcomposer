@@ -328,18 +328,7 @@ std::string GetPanelIdForDisplay(const HwcDisplay* display) {
 }
 
 std::string GetAnimationPathForDisplay(const HwcDisplay* display) {
-  if (display == nullptr) {
-    return Properties::EarlyBootAnimationPath();
-  }
-  const HwcDisplayConfig* config = display->GetCurrentConfig();
-  if (config == nullptr) {
-    config = display->GetPreferredConfig();
-  }
-  if (config == nullptr) {
-    return Properties::EarlyBootAnimationPath();
-  }
-  return Properties::EarlyBootAnimationPath(config->mode.GetRawMode().hdisplay,
-                                            config->mode.GetRawMode().vdisplay);
+  return Properties::EarlyBootAnimationPath(GetPanelIdForDisplay(display));
 }
 
 int GetHoldMsForDisplay(const HwcDisplay* display) {

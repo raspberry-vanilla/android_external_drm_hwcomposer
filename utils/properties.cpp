@@ -16,7 +16,6 @@
 
 #include "properties.h"
 
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -119,6 +118,17 @@ auto inline property_get_int32(const char *key, int32_t default_value)
 
 }  // namespace
 #endif
+
+namespace {
+
+auto GetStringProperty(const char *key, const std::string &default_value)
+    -> std::string {
+  char value[PROPERTY_VALUE_MAX] = {};
+  property_get(key, value, default_value.c_str());
+  return value;
+}
+
+}  // namespace
 
 namespace android::drm_hwcomposer {
 
@@ -339,19 +349,15 @@ auto Properties::IsEmulator() -> bool {
           strcmp(prop, "cutf_cvm") == 0);
 }
 
-auto Properties::EarlyBootAnimationPath(uint32_t width, uint32_t height)
+auto Properties::EarlyBootAnimationPath(std::string_view panel_id)
     -> std::string {
-  char path[PROPERTY_VALUE_MAX] = {};
-  if (width > 0 && height > 0) {
-    const std::string key = "ro.vendor.hwc.bootanim.path." +
-                            std::to_string(width) + "x" +
-                            std::to_string(height);
-    if (property_get(key.c_str(), path, "") > 0) {
-      return path;
-    }
-  }
-  property_get("ro.vendor.hwc.bootanim.path", path, "/vendor/etc/bootanim.raw");
-  return path;
+  constexpr char kDefaultEarlyBootAnimPath[] = "/vendor/etc/bootanim.raw";
+  std::string panel_key = "ro.vendor.hwc.bootanim.path.";
+  panel_key.append(panel_id);
+  return GetStringProperty(panel_key.c_str(),
+                           // Use panel-agnostic property as fallback.
+                           GetStringProperty("ro.vendor.hwc.bootanim.path",
+                                             kDefaultEarlyBootAnimPath));
 }
 
 void Properties::SetEarlyBootAnimationCompleted(bool completed) {

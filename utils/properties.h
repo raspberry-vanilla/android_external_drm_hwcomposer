@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -77,13 +76,12 @@ class Properties {
 
   /**
    * Retrieves the filesystem path to the early boot animation package file.
-   * When width and height are non-zero, checks
-   * ro.vendor.hwc.bootanim.path.<width>x<height> first and falls back to
-   * ro.vendor.hwc.bootanim.path if unset.
+   * When panel_id is non-empty, checks ro.vendor.hwc.bootanim.path.<panel_id>
+   * first and falls back to ro.vendor.hwc.bootanim.path if unset.
    *
    * Default: "/vendor/etc/bootanim.raw"
    */
-  static auto EarlyBootAnimationPath(uint32_t width = 0, uint32_t height = 0)
+  static auto EarlyBootAnimationPath(std::string_view panel_id = {})
       -> std::string;
 
   /**
