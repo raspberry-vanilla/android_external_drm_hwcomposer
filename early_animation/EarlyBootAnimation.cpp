@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -296,6 +297,21 @@ bool WithLockedDisplay(HwcDisplay* display, DrmHwc* hwc, Fn&& fn) {
   return std::forward<Fn>(fn)(locked_display->Get());
 }
 
+std::string GetAnimationPathForDisplay(const HwcDisplay* display) {
+  if (display == nullptr) {
+    return Properties::EarlyBootAnimationPath();
+  }
+  const HwcDisplayConfig* config = display->GetCurrentConfig();
+  if (config == nullptr) {
+    config = display->GetPreferredConfig();
+  }
+  if (config == nullptr) {
+    return Properties::EarlyBootAnimationPath();
+  }
+  return Properties::EarlyBootAnimationPath(config->mode.GetRawMode().hdisplay,
+                                            config->mode.GetRawMode().vdisplay);
+}
+
 }  // namespace
 
 std::unique_ptr<EarlyBootAnimation> EarlyBootAnimation::CreateInstance(
@@ -311,7 +327,7 @@ std::unique_ptr<EarlyBootAnimation> EarlyBootAnimation::CreateInstance(
 EarlyBootAnimation::EarlyBootAnimation(HwcDisplay* display, DrmHwc* hwc)
     : display_(display),
       hwc_(hwc),
-      animation_path_(Properties::EarlyBootAnimationPath()) {
+      animation_path_(GetAnimationPathForDisplay(display)) {
 }
 
 EarlyBootAnimation::~EarlyBootAnimation() {
