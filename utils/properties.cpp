@@ -16,9 +16,9 @@
 
 #include "properties.h"
 
-#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "utils/ColorUtil.h"
 #include "utils/log.h"
@@ -118,6 +118,17 @@ auto inline property_get_int32(const char *key, int32_t default_value)
 
 }  // namespace
 #endif
+
+namespace {
+
+auto GetStringProperty(const char *key, const std::string &default_value)
+    -> std::string {
+  char value[PROPERTY_VALUE_MAX] = {};
+  property_get(key, value, default_value.c_str());
+  return value;
+}
+
+}  // namespace
 
 namespace android::drm_hwcomposer {
 
@@ -344,19 +355,15 @@ auto Properties::IsEmulator() -> bool {
           strcmp(prop, "cutf_cvm") == 0);
 }
 
-auto Properties::EarlyBootAnimationPath(uint32_t width, uint32_t height)
+auto Properties::EarlyBootAnimationPath(std::string_view panel_id)
     -> std::string {
-  char path[PROPERTY_VALUE_MAX] = {};
-  if (width > 0 && height > 0) {
-    const std::string key = "ro.vendor.hwc.bootanim.path." +
-                            std::to_string(width) + "x" +
-                            std::to_string(height);
-    if (property_get(key.c_str(), path, "") > 0) {
-      return path;
-    }
-  }
-  property_get("ro.vendor.hwc.bootanim.path", path, "/vendor/etc/bootanim.raw");
-  return path;
+  constexpr char kDefaultEarlyBootAnimPath[] = "/vendor/etc/bootanim.raw";
+  std::string panel_key = "ro.vendor.hwc.bootanim.path.";
+  panel_key.append(panel_id);
+  return GetStringProperty(panel_key.c_str(),
+                           // Use panel-agnostic property as fallback.
+                           GetStringProperty("ro.vendor.hwc.bootanim.path",
+                                             kDefaultEarlyBootAnimPath));
 }
 
 void Properties::SetEarlyBootAnimationCompleted(bool completed) {
@@ -385,12 +392,17 @@ auto Properties::EarlyBootUseGralloc() -> bool {
   return (property_get_bool("vendor.hwc.drm.early_boot_use_gralloc", 0) != 0);
 }
 
-auto Properties::EarlyBootAnimationHoldMs() -> int {
+auto Properties::EarlyBootAnimationHoldMs(std::string_view panel_id) -> int {
   constexpr int kDefaultEarlyBootHoldMs = 1000;
-  return property_get_int32("vendor.hwc.drm.early_boot_hold_ms",
-                            // Use legacy name as first-level fallback.
-                            property_get_int32("debug.hwc.early_boot_hold_ms",
-                                               kDefaultEarlyBootHoldMs));
+  std::string panel_key = "vendor.hwc.drm.early_boot_hold_ms.";
+  panel_key.append(panel_id);
+  return property_get_int32(
+      panel_key.c_str(),
+      // Use panel-agnostic property as first-level fallback.
+      property_get_int32("vendor.hwc.drm.early_boot_hold_ms",
+                         // Use legacy name as second-level fallback.
+                         property_get_int32("debug.hwc.early_boot_hold_ms",
+                                            kDefaultEarlyBootHoldMs)));
 }
 
 auto Properties::BootAnimationCompleted() -> bool {

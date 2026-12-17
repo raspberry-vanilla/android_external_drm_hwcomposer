@@ -88,6 +88,40 @@ class StubDrmHwc : public DrmHwc {
   }
 };
 
+#if HAS_LIBDISPLAY_INFO
+std::vector<uint8_t> MakeTestEdid(const std::string& pnp_id,
+                                  uint16_t product_code) {
+  constexpr size_t kEdidBlockSize = 128;
+  constexpr size_t kMfgOffset = 8;
+  constexpr size_t kProductOffset = 10;
+  constexpr size_t kVersionOffset = 18;
+  constexpr size_t kVideoInputOffset = 20;
+  constexpr size_t kChecksumOffset = 127;
+  constexpr uint8_t kDigitalVideoInput = 0x80;
+  std::vector<uint8_t> edid(kEdidBlockSize, 0);
+  for (size_t i = 1; i < 7; ++i) {
+    edid[i] = 0xFF;
+  }
+  const auto c0 = static_cast<uint16_t>((pnp_id[0] - 'A' + 1) & 0x1F);
+  const auto c1 = static_cast<uint16_t>((pnp_id[1] - 'A' + 1) & 0x1F);
+  const auto c2 = static_cast<uint16_t>((pnp_id[2] - 'A' + 1) & 0x1F);
+  const auto mfg = static_cast<uint16_t>((c0 << 10U) | (c1 << 5U) | c2);
+  edid[kMfgOffset] = static_cast<uint8_t>((mfg >> 8U) & 0xFFU);
+  edid[kMfgOffset + 1] = static_cast<uint8_t>(mfg & 0xFFU);
+  edid[kProductOffset] = static_cast<uint8_t>(product_code & 0xFFU);
+  edid[kProductOffset + 1] = static_cast<uint8_t>((product_code >> 8U) & 0xFFU);
+  edid[kVersionOffset] = 1;
+  edid[kVersionOffset + 1] = 4;
+  edid[kVideoInputOffset] = kDigitalVideoInput;
+  uint8_t sum = 0;
+  for (size_t i = 0; i < kChecksumOffset; ++i) {
+    sum = static_cast<uint8_t>(sum + edid[i]);
+  }
+  edid[kChecksumOffset] = static_cast<uint8_t>(0U - sum);
+  return edid;
+}
+#endif  // HAS_LIBDISPLAY_INFO
+
 }  // namespace
 
 class EarlyBootAnimationTest : public ::testing::Test {
@@ -138,6 +172,28 @@ class EarlyBootAnimationTest : public ::testing::Test {
     return CreatePrimaryDisplayWithPipeline(
         {CreateFakeDrmMode(width, height, vrefresh)});
   }
+
+#if HAS_LIBDISPLAY_INFO
+  HwcDisplay* CreatePrimaryDisplayWithEdid(uint16_t width, uint16_t height,
+                                           uint32_t vrefresh,
+                                           std::vector<uint8_t> edid_bytes) {
+    anim_.reset();
+    test_display_.reset();
+    fake_device_ = std::make_unique<FakeDrmDevice>(&stub_hwc_.GetResMan());
+    FakeDrmConnector* connector = fake_device_->AddPipelineResourcesWithModes(
+        {CreateFakeDrmMode(width, height, vrefresh)}, /*is_external=*/false);
+    connector->SetEdidBlobData(std::move(edid_bytes));
+    auto pipeline = fake_device_->GetBackend().CreatePipeline(*connector);
+    if (pipeline == nullptr) {
+      return nullptr;
+    }
+    test_display_ = std::make_unique<HwcDisplay>(kPrimaryDisplay,
+                                                 /*is_virtual=*/false,
+                                                 &stub_hwc_);
+    test_display_->SetPipeline(std::move(pipeline));
+    return test_display_.get();
+  }
+#endif  // HAS_LIBDISPLAY_INFO
 
   HwcDisplay* CreateBoundPrimaryDisplayWithModes(std::vector<DrmMode> modes) {
     anim_.reset();
@@ -355,6 +411,10 @@ class EarlyBootAnimationTest : public ::testing::Test {
 
   const std::string& GetAnimationPath() const {
     return anim_->animation_path_;
+  }
+
+  int GetFirstFrameHoldMs() const {
+    return anim_->first_frame_hold_ms_;
   }
 
   static bool WriteRawAnimationFile(const TemporaryFile& tf, uint32_t width,
@@ -1695,108 +1755,74 @@ TEST_F(EarlyBootAnimationTest, StartFailsWhenNonNullHwcLacksBoundDisplay) {
   EXPECT_TRUE(Properties::EarlyBootAnimationCompleted());
 }
 
-TEST_F(EarlyBootAnimationTest, ResolutionSpecificPropertyPreferredOverBase) {
+TEST_F(EarlyBootAnimationTest, EarlyBootAnimationPathPrecedence) {
+  {
+    const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
+                                       "/vendor/etc/base.raw");
+    const ScopedTestProperty panel_prop("ro.vendor.hwc.bootanim.path.boe_0de4",
+                                        "/vendor/etc/panel.raw");
+    EXPECT_EQ(Properties::EarlyBootAnimationPath("boe_0de4"),
+              "/vendor/etc/panel.raw");
+  }
+  {
+    const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
+                                       "/vendor/etc/base.raw");
+    const ScopedTestProperty panel_prop("ro.vendor.hwc.bootanim.path.boe_0de4",
+                                        nullptr);
+    EXPECT_EQ(Properties::EarlyBootAnimationPath("boe_0de4"),
+              "/vendor/etc/base.raw");
+    EXPECT_EQ(Properties::EarlyBootAnimationPath(), "/vendor/etc/base.raw");
+  }
+  {
+    const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path", nullptr);
+    const ScopedTestProperty panel_prop("ro.vendor.hwc.bootanim.path.boe_0de4",
+                                        nullptr);
+    EXPECT_EQ(Properties::EarlyBootAnimationPath("boe_0de4"),
+              "/vendor/etc/bootanim.raw");
+    EXPECT_EQ(Properties::EarlyBootAnimationPath(), "/vendor/etc/bootanim.raw");
+  }
+}
+
+#if HAS_LIBDISPLAY_INFO
+TEST_F(EarlyBootAnimationTest, PanelSpecificPathPreferredOverBase) {
   TemporaryFile base_file;
-  TemporaryFile res_file;
+  TemporaryFile panel_file;
   ASSERT_TRUE(WriteRawAnimationFile(base_file, 4, 4, 1, 0x11));
-  ASSERT_TRUE(WriteRawAnimationFile(res_file, 12, 8, 3, 0x22));
+  ASSERT_TRUE(WriteRawAnimationFile(panel_file, 12, 8, 3, 0x22));
 
   const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
                                            "0");
   const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
                                      base_file.path);
-  const ScopedTestProperty res_prop("ro.vendor.hwc.bootanim.path.32x24",
-                                    res_file.path);
+  const ScopedTestProperty panel_prop("ro.vendor.hwc.bootanim.path.boe_0de4",
+                                      panel_file.path);
 
-  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(32, 24, 60);
+  HwcDisplay* display = CreatePrimaryDisplayWithEdid(32, 24, 60,
+                                                     MakeTestEdid("BOE",
+                                                                  0x0DE4));
   ASSERT_NE(display, nullptr);
-  ASSERT_NE(display->GetCurrentConfig(), nullptr);
 
   ASSERT_TRUE(CreateAnimInstance(display));
-  EXPECT_EQ(GetAnimationPath(), res_file.path);
+  EXPECT_EQ(GetAnimationPath(), panel_file.path);
   EXPECT_EQ(GetHeader().width, 12U);
   EXPECT_EQ(GetHeader().height, 8U);
   EXPECT_EQ(GetHeader().num_frames, 3U);
 }
 
-TEST_F(EarlyBootAnimationTest,
-       ResolutionSpecificPropertyUsesPreferredConfigBeforeModeset) {
+TEST_F(EarlyBootAnimationTest, UnsetPanelSpecificPathUsesBase) {
   TemporaryFile base_file;
-  TemporaryFile res_file;
-  ASSERT_TRUE(WriteRawAnimationFile(base_file, 4, 4, 1, 0x11));
-  ASSERT_TRUE(WriteRawAnimationFile(res_file, 16, 12, 2, 0x33));
-
-  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
-                                           "0");
-  const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
-                                     base_file.path);
-  const ScopedTestProperty res_prop("ro.vendor.hwc.bootanim.path.40x30",
-                                    res_file.path);
-
-  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(40, 30, 60);
-  ASSERT_NE(display, nullptr);
-  // Mirror HwcDisplay::Init(): RefreshConfigsFromConnector() resets
-  // active_config_id_ = 0 while populating preferred_config_id.
-  ASSERT_TRUE(display->RefreshConfigsFromConnector());
-  ASSERT_EQ(display->GetCurrentConfig(), nullptr);
-  ASSERT_NE(display->GetPreferredConfig(), nullptr);
-
-  ASSERT_TRUE(CreateAnimInstance(display));
-  EXPECT_EQ(GetAnimationPath(), res_file.path);
-  EXPECT_EQ(GetHeader().width, 16U);
-  EXPECT_EQ(GetHeader().height, 12U);
-  EXPECT_EQ(GetHeader().num_frames, 2U);
-}
-
-TEST_F(EarlyBootAnimationTest,
-       ResolutionSpecificPropertyPicksPreferredAmongMultipleModes) {
-  TemporaryFile base_file;
-  TemporaryFile large_file;
-  TemporaryFile preferred_file;
-  ASSERT_TRUE(WriteRawAnimationFile(base_file, 4, 4, 1, 0x11));
-  ASSERT_TRUE(WriteRawAnimationFile(large_file, 20, 16, 4, 0x22));
-  ASSERT_TRUE(WriteRawAnimationFile(preferred_file, 12, 8, 2, 0x33));
-
-  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
-                                           "0");
-  const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
-                                     base_file.path);
-  const ScopedTestProperty large_prop("ro.vendor.hwc.bootanim.path.64x48",
-                                      large_file.path);
-  const ScopedTestProperty preferred_prop("ro.vendor.hwc.bootanim.path.32x24",
-                                          preferred_file.path);
-
-  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(
-      {CreateFakeDrmMode(64, 48, 60, /*type=*/0, "64x48"),
-       CreateFakeDrmMode(32, 24, 60, DRM_MODE_TYPE_PREFERRED, "32x24")});
-  ASSERT_NE(display, nullptr);
-  ASSERT_TRUE(display->RefreshConfigsFromConnector());
-  ASSERT_EQ(display->GetCurrentConfig(), nullptr);
-  ASSERT_NE(display->GetPreferredConfig(), nullptr);
-  ASSERT_EQ(display->GetPreferredConfig()->mode.GetRawMode().hdisplay, 32U);
-  ASSERT_EQ(display->GetPreferredConfig()->mode.GetRawMode().vdisplay, 24U);
-
-  ASSERT_TRUE(CreateAnimInstance(display));
-  EXPECT_EQ(GetAnimationPath(), preferred_file.path);
-  EXPECT_EQ(GetHeader().width, 12U);
-  EXPECT_EQ(GetHeader().height, 8U);
-  EXPECT_EQ(GetHeader().num_frames, 2U);
-}
-
-TEST_F(EarlyBootAnimationTest, UnsetResolutionSpecificPropertyUsesBase) {
-  TemporaryFile base_file;
-  TemporaryFile suffixed_file;
   ASSERT_TRUE(WriteRawAnimationFile(base_file, 6, 6, 2, 0x44));
-  ASSERT_TRUE(WriteRawAnimationFile(suffixed_file, 12, 8, 3, 0x22));
 
   const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
                                            "0");
   const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
                                      base_file.path);
-  const ScopedTestProperty unset_res_prop("ro.vendor.hwc.bootanim.path.32x24",
-                                          "");
+  const ScopedTestProperty
+      unset_panel_prop("ro.vendor.hwc.bootanim.path.boe_0de4", nullptr);
 
-  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(32, 24, 60);
+  HwcDisplay* display = CreatePrimaryDisplayWithEdid(32, 24, 60,
+                                                     MakeTestEdid("BOE",
+                                                                  0x0DE4));
   ASSERT_NE(display, nullptr);
 
   ASSERT_TRUE(CreateAnimInstance(display));
@@ -1806,20 +1832,23 @@ TEST_F(EarlyBootAnimationTest, UnsetResolutionSpecificPropertyUsesBase) {
   EXPECT_EQ(GetHeader().num_frames, 2U);
 }
 
-TEST_F(EarlyBootAnimationTest, OtherResolutionPropertyIgnored) {
+TEST_F(EarlyBootAnimationTest, OtherPanelPathPropertyIgnored) {
   TemporaryFile base_file;
-  TemporaryFile other_res_file;
+  TemporaryFile other_panel_file;
   ASSERT_TRUE(WriteRawAnimationFile(base_file, 6, 6, 2, 0x44));
-  ASSERT_TRUE(WriteRawAnimationFile(other_res_file, 16, 12, 4, 0x66));
+  ASSERT_TRUE(WriteRawAnimationFile(other_panel_file, 16, 12, 4, 0x66));
 
   const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
                                            "0");
   const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
                                      base_file.path);
-  const ScopedTestProperty other_res_prop("ro.vendor.hwc.bootanim.path.64x48",
-                                          other_res_file.path);
+  const ScopedTestProperty
+      other_panel_prop("ro.vendor.hwc.bootanim.path.sdc_4217",
+                       other_panel_file.path);
 
-  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(32, 24, 60);
+  HwcDisplay* display = CreatePrimaryDisplayWithEdid(32, 24, 60,
+                                                     MakeTestEdid("BOE",
+                                                                  0x0DE4));
   ASSERT_NE(display, nullptr);
 
   ASSERT_TRUE(CreateAnimInstance(display));
@@ -1830,22 +1859,235 @@ TEST_F(EarlyBootAnimationTest, OtherResolutionPropertyIgnored) {
 }
 
 TEST_F(EarlyBootAnimationTest,
-       MissingResolutionSpecificFileFailsInitWithoutFallback) {
+       MissingPanelSpecificFileFailsInitWithoutFallback) {
   TemporaryFile base_file;
   ASSERT_TRUE(WriteRawAnimationFile(base_file, 6, 6, 2, 0x44));
-  const std::string missing_res_path = std::string(base_file.path) + ".missing";
+  const std::string missing_panel_path = std::string(base_file.path) +
+                                         ".missing";
 
   const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
                                            "0");
   const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
                                      base_file.path);
-  const ScopedTestProperty res_prop("ro.vendor.hwc.bootanim.path.32x24",
-                                    missing_res_path.c_str());
+  const ScopedTestProperty panel_prop("ro.vendor.hwc.bootanim.path.boe_0de4",
+                                      missing_panel_path.c_str());
 
-  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(32, 24, 60);
+  HwcDisplay* display = CreatePrimaryDisplayWithEdid(32, 24, 60,
+                                                     MakeTestEdid("BOE",
+                                                                  0x0DE4));
   ASSERT_NE(display, nullptr);
 
   EXPECT_FALSE(CreateAnimInstance(display));
+}
+#endif  // HAS_LIBDISPLAY_INFO
+
+TEST_F(EarlyBootAnimationTest, MissingEdidPathFallsBackToBase) {
+  TemporaryFile base_file;
+  TemporaryFile panel_file;
+  ASSERT_TRUE(WriteRawAnimationFile(base_file, 6, 6, 2, 0x44));
+  ASSERT_TRUE(WriteRawAnimationFile(panel_file, 12, 8, 3, 0x22));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty base_prop("ro.vendor.hwc.bootanim.path",
+                                     base_file.path);
+  const ScopedTestProperty panel_prop("ro.vendor.hwc.bootanim.path.boe_0de4",
+                                      panel_file.path);
+
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(32, 24, 60);
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display));
+  EXPECT_EQ(GetAnimationPath(), base_file.path);
+  EXPECT_EQ(GetHeader().width, 6U);
+  EXPECT_EQ(GetHeader().height, 6U);
+  EXPECT_EQ(GetHeader().num_frames, 2U);
+}
+
+TEST_F(EarlyBootAnimationTest, FirstFrameHoldIsAdditiveWithFrameDuration) {
+  AnimationHeader hdr{};
+  std::memcpy(hdr.magic.data(), "RAWF", 4);
+  hdr.width = 4;
+  hdr.height = 4;
+  hdr.fps = 20;
+  hdr.num_frames = 1;
+  hdr.format = DRM_FORMAT_ARGB8888;
+  std::vector<uint8_t> pixels(static_cast<size_t>(hdr.width) * hdr.height * 4,
+                              0x5AU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  const ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "40");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  HwcDisplay* display = CreateBoundPrimaryDisplayWithModes(
+      {CreateFakeDrmMode(16, 16, 20, DRM_MODE_TYPE_PREFERRED, "16p20")});
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display, &GetStubHwc()));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(TriggerStart());
+  WaitForCompletion();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  TriggerStop();
+
+  // 20 Hz frame duration (50ms) + 40ms first-frame hold = 90ms expected.
+  // Before the fix, holds <= frame_duration_ were swallowed into 50ms.
+  EXPECT_GE(elapsed, std::chrono::milliseconds(80));
+}
+
+TEST_F(EarlyBootAnimationTest,
+       ProgrammableFrameHoldIsAdditiveWithFrameDuration) {
+  AnimationHeader hdr{};
+  std::memcpy(hdr.magic.data(), "RAWF", 4);
+  hdr.width = 4;
+  hdr.height = 4;
+  hdr.fps = 20;
+  hdr.num_frames = 1;
+  hdr.format = DRM_FORMAT_ARGB8888;
+  hdr.hold_frame = 0;
+  hdr.hold_duration_ms = 40;
+  std::vector<uint8_t> pixels(static_cast<size_t>(hdr.width) * hdr.height * 4,
+                              0x5AU);
+
+  TemporaryFile tf;
+  ASSERT_EQ(write(tf.fd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
+  ASSERT_EQ(write(tf.fd, pixels.data(), pixels.size()),
+            static_cast<ssize_t>(pixels.size()));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty completed_prop("vendor.hwc.bootanim.completed", "0");
+  const ScopedTestProperty hold_prop("vendor.hwc.drm.early_boot_hold_ms", "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path", tf.path);
+
+  HwcDisplay* display = CreateBoundPrimaryDisplayWithModes(
+      {CreateFakeDrmMode(16, 16, 20, DRM_MODE_TYPE_PREFERRED, "16p20")});
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display, &GetStubHwc()));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(TriggerStart());
+  WaitForCompletion();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  TriggerStop();
+
+  // 20 Hz frame duration (50ms) + 40ms programmable hold = 90ms expected.
+  EXPECT_GE(elapsed, std::chrono::milliseconds(80));
+}
+
+#if HAS_LIBDISPLAY_INFO
+TEST_F(EarlyBootAnimationTest,
+       PanelSpecificHoldOverridesBoardDefaultAndLegacy) {
+  TemporaryFile anim_file;
+  ASSERT_TRUE(WriteRawAnimationFile(anim_file, 4, 4, 1, 0x11));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path",
+                                     anim_file.path);
+  const ScopedTestProperty legacy_prop("debug.hwc.early_boot_hold_ms", "600");
+  const ScopedTestProperty board_prop("vendor.hwc.drm.early_boot_hold_ms",
+                                      "800");
+  const ScopedTestProperty
+      panel_prop("vendor.hwc.drm.early_boot_hold_ms.boe_0de4", "250");
+
+  HwcDisplay* display = CreatePrimaryDisplayWithEdid(32, 24, 60,
+                                                     MakeTestEdid("BOE",
+                                                                  0x0DE4));
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display));
+  EXPECT_EQ(GetFirstFrameHoldMs(), 250);
+}
+
+TEST_F(EarlyBootAnimationTest,
+       PanelSpecificHoldZeroOverridesNonZeroBoardDefault) {
+  TemporaryFile anim_file;
+  ASSERT_TRUE(WriteRawAnimationFile(anim_file, 4, 4, 1, 0x11));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path",
+                                     anim_file.path);
+  const ScopedTestProperty board_prop("vendor.hwc.drm.early_boot_hold_ms",
+                                      "800");
+  const ScopedTestProperty
+      panel_prop("vendor.hwc.drm.early_boot_hold_ms.sdc_4217", "0");
+
+  HwcDisplay* display = CreatePrimaryDisplayWithEdid(32, 24, 60,
+                                                     MakeTestEdid("SDC",
+                                                                  0x4217));
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display));
+  EXPECT_EQ(GetFirstFrameHoldMs(), 0);
+}
+
+TEST_F(EarlyBootAnimationTest, UnsetPanelSpecificHoldFallsBackThroughChain) {
+  TemporaryFile anim_file;
+  ASSERT_TRUE(WriteRawAnimationFile(anim_file, 4, 4, 1, 0x11));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path",
+                                     anim_file.path);
+  const ScopedTestProperty
+      unset_panel_prop("vendor.hwc.drm.early_boot_hold_ms.sdc_4217", "");
+
+  HwcDisplay* display = CreatePrimaryDisplayWithEdid(32, 24, 60,
+                                                     MakeTestEdid("SDC",
+                                                                  0x4217));
+  ASSERT_NE(display, nullptr);
+
+  {
+    const ScopedTestProperty legacy_prop("debug.hwc.early_boot_hold_ms", "500");
+    const ScopedTestProperty board_prop("vendor.hwc.drm.early_boot_hold_ms",
+                                        "700");
+    ASSERT_TRUE(CreateAnimInstance(display));
+    EXPECT_EQ(GetFirstFrameHoldMs(), 700);
+  }
+  {
+    const ScopedTestProperty legacy_prop("debug.hwc.early_boot_hold_ms", "500");
+    const ScopedTestProperty board_prop("vendor.hwc.drm.early_boot_hold_ms",
+                                        "");
+    ASSERT_TRUE(CreateAnimInstance(display));
+    EXPECT_EQ(GetFirstFrameHoldMs(), 500);
+  }
+  {
+    const ScopedTestProperty legacy_prop("debug.hwc.early_boot_hold_ms", "");
+    const ScopedTestProperty board_prop("vendor.hwc.drm.early_boot_hold_ms",
+                                        "");
+    ASSERT_TRUE(CreateAnimInstance(display));
+    EXPECT_EQ(GetFirstFrameHoldMs(), 1000);
+  }
+}
+#endif  // HAS_LIBDISPLAY_INFO
+
+TEST_F(EarlyBootAnimationTest, MissingEdidFallsBackToBoardDefaultHold) {
+  TemporaryFile anim_file;
+  ASSERT_TRUE(WriteRawAnimationFile(anim_file, 4, 4, 1, 0x11));
+
+  const ScopedTestProperty disable_on_bind("vendor.hwc.drm.bootanim.enable",
+                                           "0");
+  const ScopedTestProperty path_prop("ro.vendor.hwc.bootanim.path",
+                                     anim_file.path);
+  const ScopedTestProperty board_prop("vendor.hwc.drm.early_boot_hold_ms",
+                                      "450");
+  const ScopedTestProperty
+      panel_prop("vendor.hwc.drm.early_boot_hold_ms.sdc_4217", "150");
+
+  HwcDisplay* display = CreatePrimaryDisplayWithPipeline(32, 24, 60);
+  ASSERT_NE(display, nullptr);
+
+  ASSERT_TRUE(CreateAnimInstance(display));
+  EXPECT_EQ(GetFirstFrameHoldMs(), 450);
 }
 // NOLINTEND(readability-magic-numbers)
 

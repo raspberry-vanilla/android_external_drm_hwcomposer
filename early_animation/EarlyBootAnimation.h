@@ -226,6 +226,7 @@ class EarlyBootAnimation {
   uint32_t offset_x_ = 0;
   uint32_t offset_y_ = 0;
   std::string animation_path_;
+  int first_frame_hold_ms_ = 0;
   UniqueFd fd_ = MakeUniqueFd(-1);
 };
 
