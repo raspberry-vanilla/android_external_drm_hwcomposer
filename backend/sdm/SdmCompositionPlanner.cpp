@@ -89,6 +89,21 @@ CompositionType SdmCompositionTypeToDrmHwc(int32_t sdm_composition_type) {
   return CompositionType::kInvalid;
 }
 
+bool ForceClientComposition(const ICompositorDisplay* display,
+                            const HwcLayer* layer) {
+  if (display->CtmByGpu()) {
+    return true;
+  }
+
+  // b/557260536: Solid color layers are not working properly
+  // in SDM when serviced by device. Force all solid color
+  // layers to client.
+  // TODO(b/557961309): Re-visit this once SDM is fixed.
+  return layer->GetSfType() == CompositionType::kSolidColor;
+}
+
+}  // namespace
+
 android_dataspace_t ReconstructDataspace(HwcColorspace colorspace,
                                          TransferFunction tf,
                                          BufferSampleRange range) {
@@ -147,21 +162,6 @@ android_dataspace_t ReconstructDataspace(HwcColorspace colorspace,
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   return static_cast<android_dataspace_t>(standard | transfer | range_val);
 }
-
-bool ForceClientComposition(const ICompositorDisplay* display,
-                            const HwcLayer* layer) {
-  if (display->CtmByGpu()) {
-    return true;
-  }
-
-  // b/557260536: Solid color layers are not working properly
-  // in SDM when serviced by device. Force all solid color
-  // layers to client.
-  // TODO(b/557961309): Re-visit this once SDM is fixed.
-  return layer->GetSfType() == CompositionType::kSolidColor;
-}
-
-}  // namespace
 
 SdmCompositionPlanner::SdmCompositionPlanner(
     uint64_t sdm_display_id, sdm::SDMDisplayLayerBuilderIntf* layer_intf,

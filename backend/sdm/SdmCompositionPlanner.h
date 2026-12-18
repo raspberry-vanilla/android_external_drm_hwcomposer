@@ -20,6 +20,8 @@
 #include <map>
 #include <memory>
 
+#include <system/graphics-base-v1.0.h>
+
 #include "compositor/CompositionPlanner.h"
 
 namespace sdm {
@@ -30,10 +32,17 @@ class SDMDisplaySettingsIntf;
 
 namespace android::drm_hwcomposer {
 
+enum class BufferSampleRange : int32_t;
 enum class CompositionType;
+enum class HwcColorspace : int32_t;
 class HwcWriteback;
 struct LayerData;
 class PrimeFdsSharedBase;
+enum class TransferFunction : int32_t;
+
+android_dataspace_t ReconstructDataspace(HwcColorspace colorspace,
+                                         TransferFunction tf,
+                                         BufferSampleRange range);
 
 // CompositionPlanner implementation that interfaces with SDM.
 // The HwcLayer and LayerData properties are plumbed down to SDM using
